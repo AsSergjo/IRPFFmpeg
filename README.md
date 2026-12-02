@@ -10,7 +10,7 @@ The project is a lightweight C++17 Win32 application: no Electron, no browser sh
 
 [Watch a short IRPFFmpeg demo on YouTube](https://youtu.be/X2e2nDBxn6Y).
 
-![IRPFFmpeg normal mode](normal_mode.png)
+![IRPFFmpeg normal mode](docs/assets/normal_mode.png)
 
 Normal mode with a radio station playing: cover art, spectrum, playback controls and the station list.
 
@@ -34,20 +34,20 @@ The **Folders** tab lets you browse music folders and subfolders, then play the 
 <details>
 <summary>Compact mode with and without the spectrum</summary>
 
-![IRPFFmpeg compact mode with spectrum](compact_mode.png)
+![IRPFFmpeg compact mode with spectrum](docs/assets/compact_mode.png)
 
-![IRPFFmpeg compact mode without spectrum](compact_mode_without_spektr.png)
+![IRPFFmpeg compact mode without spectrum](docs/assets/compact_mode_without_spektr.png)
 
 </details>
 
 <details>
 <summary>Settings, equalizer and artwork editor</summary>
 
-![IRPFFmpeg parametric equalizer](equalizer_window.png)
+![IRPFFmpeg parametric equalizer](docs/assets/equalizer_window.png)
 
 Parametric equalizer: six bands with independent Gain/Q controls and a live graph of the resulting frequency response.
 
-![IRPFFmpeg settings window](window_programm_setting.png)
+![IRPFFmpeg settings window](docs/assets/window_programm_setting.png)
 
 ![Preview before embedding artwork in a local track](docs/assets/add-artwork.png)
 

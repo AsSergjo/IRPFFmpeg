@@ -10,7 +10,7 @@ FFmpeg декодирует звук для воспроизведения бе�
 
 [Короткое видео с работой IRPFFmpeg на YouTube](https://youtu.be/X2e2nDBxn6Y).
 
-![Обычный режим IRPFFmpeg](normal_mode.png)
+![Обычный режим IRPFFmpeg](docs/assets/normal_mode.png)
 
 Обычный режим во время эфира: обложка, спектр, кнопки воспроизведения и список станций.
 
@@ -34,20 +34,20 @@ FFmpeg декодирует звук для воспроизведения бе�
 <details>
 <summary>Компактный режим со спектром и без него</summary>
 
-![Компактный режим IRPFFmpeg со спектром](compact_mode.png)
+![Компактный режим IRPFFmpeg со спектром](docs/assets/compact_mode.png)
 
-![Компактный режим IRPFFmpeg без спектра](compact_mode_without_spektr.png)
+![Компактный режим IRPFFmpeg без спектра](docs/assets/compact_mode_without_spektr.png)
 
 </details>
 
 <details>
 <summary>Настройки, эквалайзер и добавление обложки</summary>
 
-![Параметрический эквалайзер IRPFFmpeg](equalizer_window.png)
+![Параметрический эквалайзер IRPFFmpeg](docs/assets/equalizer_window.png)
 
 Параметрический эквалайзер: шесть полос с независимой настройкой усиления и добротности, с графиком результирующей АЧХ.
 
-![Окно настроек IRPFFmpeg на английском](window_programm_setting.png)
+![Окно настроек IRPFFmpeg на английском](docs/assets/window_programm_setting.png)
 
 ![Предпросмотр перед добавлением обложки в локальный трек](docs/assets/add-artwork.png)
 

@@ -58,7 +58,7 @@ MIT License
 Можно использовать скриншот:
 
 ```text
-normal_mode.png
+docs/assets/normal_mode.png
 ```
 
 ## Первое описание репозитория
