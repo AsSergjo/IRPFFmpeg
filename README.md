@@ -1,8 +1,10 @@
 # IRPFFmpeg
 
-[Russian version](README_RU.md)
+[Russian version](README_RU.md) · [Quick start](#quick-start) · [Screenshots](#screenshots)
 
-IRPFFmpeg is a desktop internet radio player for Windows. It plays network audio streams through FFmpeg, shows the current track, loads cover art, keeps playback history and can record broadcasts to MP3 320 kbit/sec or FLAC.
+IRPFFmpeg is a Windows desktop **internet radio player** focused on **faithful sound reproduction**. Tune in to stations from an M3U playlist, see track information and artwork, and record broadcasts to MP3 or FLAC. You can also play local MP3, FLAC, WAV, M4A, AAC, Ogg and Opus files from your music folders.
+
+FFmpeg decodes audio for playback without re-encoding it. The player processes the signal in 32-bit floating point and outputs it through WASAPI. The final limiter protects against digital clipping on peaks, while optional GainRider reduces the level when the limiter is working too hard. LUFS normalization and a six-band parametric EQ are available when you need more consistent loudness or precise tonal adjustments.
 
 The project is a lightweight C++17 Win32 application: no Electron, no browser shell, with a separate launcher that prepares the FFmpeg/SDL2 DLL environment.
 
@@ -10,28 +12,53 @@ The project is a lightweight C++17 Win32 application: no Electron, no browser sh
 
 ![IRPFFmpeg normal mode](normal_mode.png)
 
-Main window: playlist management, playback controls, stream status, cover art, history and spectrum visualization in the normal layout.
+Normal mode with a radio station playing: cover art, spectrum, playback controls and the station list.
+
+## Local music
+
+The **Folders** tab lets you browse music folders and subfolders, then play the files in the selected folder in order. The player displays embedded artwork and track tags. For MP3 and FLAC files without artwork, you can preview and embed an image without re-encoding the audio.
+
+![Browsing local music folders in IRPFFmpeg](docs/assets/local-folders.png)
+
+## Screenshots
+
+<details>
+<summary>M3U playlists and radio track history</summary>
+
+![M3U playlist catalog](docs/assets/playlist-catalog.png)
+
+![Radio track history](docs/assets/track-history.png)
+
+</details>
+
+<details>
+<summary>Compact mode with and without the spectrum</summary>
+
+![IRPFFmpeg compact mode with spectrum](compact_mode.png)
+
+![IRPFFmpeg compact mode without spectrum](compact_mode_without_spektr.png)
+
+</details>
+
+<details>
+<summary>Settings, equalizer and artwork editor</summary>
 
 ![IRPFFmpeg parametric equalizer](equalizer_window.png)
 
 Parametric equalizer: six bands with independent Gain/Q controls and a live graph of the resulting frequency response.
 
-![IRPFFmpeg compact mode](compact_mode.png)
-
-Compact mode: a small spectrum window with the current track line, previous-station button and restore-to-normal button.
-
-![IRPFFmpeg compact mode without spectrum](compact_mode_without_spektr.png)
-
-Spectrum-free compact mode: elapsed playback time, current track and controls in a single narrow row.
-
 ![IRPFFmpeg settings window](window_programm_setting.png)
 
-Settings window: language selection, audio processing modules, tray behavior, cover popup and compact-mode options.
+![Preview before embedding artwork in a local track](docs/assets/add-artwork.png)
+
+</details>
 
 ## Features
 
 - play internet radio streams by URL;
-- work with M3U playlists;
+- browse and edit multiple M3U station playlists without interrupting playback;
+- play local music from folders and subfolders, with automatic playback of the next track;
+- preview and embed artwork in MP3 and FLAC files;
 - add, delete, rename, save and switch stations from the interface;
 - show ICY/stream metadata and technical stream status;
 - keep user-defined station names unchanged when stream metadata is updated;
@@ -40,7 +67,7 @@ Settings window: language selection, audio processing modules, tray behavior, co
 - record the current broadcast to `Rec`;
 - export recordings to MP3 320 kbit/sec or FLAC;
 - write metadata and cover art to recordings when available;
-- adjust volume from the dedicated arc control and tune a six-band parametric equalizer with a live summed frequency-response graph;
+- adjust volume with the slider and tune a six-band parametric equalizer with a live frequency-response graph;
 - Stereo Width, Exciter, DeepBass, Speech Intelligibility Compressor, Station LUFS Normalizer, GainRider and final limiter;
 - minimize to the system tray;
 - compact mode with spectrum visualization, elapsed playback time, current track text, previous-station button and restore-to-normal button;
@@ -53,24 +80,27 @@ Settings window: language selection, audio processing modules, tray behavior, co
 
 ## Quick Start
 
-Run:
+1. Download [the archive with the required libraries](https://github.com/AsSergjo/IRPFFmpeg/releases/download/v1.0.3/IRPFFmpeg-support-win-x64.zip) unless you already have the `heap_dll` folder.
+2. From [GitHub Releases](https://github.com/AsSergjo/IRPFFmpeg/releases), download the project archive, named `IRPFFmpeg-v2.0.0.1-project-win-x64.zip` for version 2.0.0.1. Extract both archives into the same folder.
+3. Run `Start_IRPFFmpeg.exe`. Launching `IRPFFmpeg.exe` directly bypasses the launcher that sets up the DLL search path.
 
-```text
-Start_IRPFFmpeg.exe
-```
+For an update, close the player and extract only the project archive over the existing installation. Keep your `app.dat` and `playlist.m3u`: back them up first and skip replacing them. Reuse the existing `heap_dll`.
 
-It is better not to run `IRPFFmpeg.exe` directly: the main application needs libraries from the `heap_dll` folder. The launcher checks for DLLs, temporarily adds `heap_dll` to the child process `PATH` and starts the player.
+### How to use
 
-Recommended download flow from GitHub Releases:
+1. **Listen to radio.** Open **Stations**, click `playlist.m3u`, then double-click a station. To connect another `.m3u`, go back to the playlist catalog and click **+**. To add one URL, right-click the station list inside a playlist and select **Add station**.
+2. **Play music from your disk.** Open **Folders**, click **+**, choose a music folder and double-click it to open it. Double-click a track to play it. The next file in that folder starts automatically when the track ends.
+3. **Add artwork to a local track.** Right-click an MP3 or FLAC without artwork and select **Add artwork…**. Preview the image and click **Embed in file**.
+4. **Adjust audio or record.** Use the volume slider and the equalizer button below the cover. To record a radio stream, choose MP3 or FLAC in **Settings**, then click the round record button. Click it again to stop; files are saved in `Rec`.
+5. **Switch to compact mode.** Double-click the cover. For a single-line window, enable **Compact mode without spectrum** in **Settings**. Double-click the track line or click the restore button to return to the normal window.
 
-1. Download the DLL support archive `IRPFFmpeg-support-win-x64.zip` once if you do not already have a `heap_dll` folder with third-party DLLs.
-2. Download the project archive for the current version, for example `IRPFFmpeg-v1.2.4-project-win-x64.zip`.
-3. Extract both archives into the same folder.
-4. Run `Start_IRPFFmpeg.exe`.
+Open **History** to see previous radio tracks. Change the interface language in **Settings → Language**. For more detail, see the [user guide (Russian)](docs/USER_GUIDE.md).
+
+### Runtime files
 
 `IRPFFmpeg-support-win-x64.zip` contains only third-party runtime DLLs inside `heap_dll` and is not tied to the application version. It only needs to change when the third-party DLL set changes.
 
-Versioned project archives contain only IRPFFmpeg project files: `IRPFFmpeg.exe`, `Start_IRPFFmpeg.exe`, language files, documentation and project support files. Starting with `v1.1.0`, new versions are published without third-party DLLs; extract the new project archive over a working folder that already has `heap_dll`.
+Versioned project archives contain the two EXEs, language files, documentation, a starter playlist and default settings. They do not include third-party DLLs or screenshots. The screenshot gallery is available in the [online README](https://github.com/AsSergjo/IRPFFmpeg#screenshots).
 
 Minimal working folder layout after extracting the DLL support archive and the project archive:
 
@@ -96,8 +126,6 @@ Language/
 LICENSE
 THIRD_PARTY_NOTICES.md
 ```
-
-If you already have a working folder with `heap_dll`, update by downloading the new project archive and extracting it over the current folder.
 
 If you assemble the package manually, use x64 DLLs only and do not mix files from different builds.
 

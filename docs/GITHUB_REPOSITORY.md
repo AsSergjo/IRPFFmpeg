@@ -2,16 +2,22 @@
 
 ## About
 
-Короткое описание для поля About:
+Короткое описание для поля About репозитория:
 
 ```text
-Windows internet radio player built with C++17, Win32 and FFmpeg, with cover art, compact mode, audio DSP and MP3/FLAC recording.
+Windows internet radio player with local music playback and a focus on faithful sound: WASAPI output, 32-bit float processing, and peak protection.
 ```
 
 Русский вариант:
 
 ```text
-Проигрыватель интернет-радио для Windows на C++17/Win32/FFmpeg с обложками, компактным режимом, обработкой звука и записью в MP3/FLAC.
+Проигрыватель интернет-радио и локальной музыки для Windows с упором на верность исходному звуку: вывод через WASAPI, 32-битная обработка с плавающей точкой и защита от цифровой перегрузки.
+```
+
+## Био профиля
+
+```text
+Building IRPFFmpeg, a Windows internet radio player with local music playback and a focus on faithful sound.
 ```
 
 ## Topics
@@ -27,6 +33,7 @@ internet-radio
 radio-player
 m3u
 audio-player
+music-player
 audio-processing
 mp3
 flac
@@ -51,11 +58,11 @@ MIT License
 Можно использовать скриншот:
 
 ```text
-docs/assets/main-window.png
+normal_mode.png
 ```
 
 ## Первое описание репозитория
 
 ```markdown
-IRPFFmpeg is a compact Windows internet radio player. It plays network audio streams through FFmpeg, manages M3U playlists, shows current track metadata, searches for cover art, offers a compact always-on-top mode, applies realtime audio processing and records broadcasts to MP3 or FLAC.
+IRPFFmpeg is a native Windows internet radio player built with C++17, Win32, and FFmpeg. It focuses on faithful sound with 32-bit floating-point processing, WASAPI output, and a final limiter that protects against digital clipping. It manages multiple M3U station playlists and records radio in MP3 or FLAC. It also plays music from folders and subfolders, lets you embed artwork in MP3 and FLAC files, and offers a compact mode and six-band parametric equalizer.
 ```

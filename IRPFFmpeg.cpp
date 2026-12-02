@@ -1,5 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
-#define _WIN32_WINNT 0x0600
+#define _WIN32_WINNT 0x0A00
 #include "framework.h"
 #include "IRPFFmpeg.h"
 #include "compact_mode.h"
@@ -7,21 +7,28 @@
 #include "eq_window.h"
 #include "file_recording.h"
 #include "language_manager.h"
+#include "local_play.h"
 #include "resource.h"
+#include "ui_icons.h"
 
 #include <windowsx.h> 
 #include <commctrl.h> 
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <algorithm>
 #include <cmath>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <memory>
 #include <map>
+#include <unordered_map>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
 #include <chrono>
+#include <condition_variable>
+#include <utility>
 #include <ctime>
 #include <cstdarg>
 #include <cctype>
@@ -32,23 +39,22 @@
 #include <wininet.h>
 #include <uxtheme.h>
 #include <dwmapi.h>
-#include <shlwapi.h> // Для PathCombine
 #include <gdiplus.h>
+#include <shlwapi.h> // Для PathCombine
 
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "UxTheme.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "gdiplus.lib")
 
 const int MAX_RECONNECT_ATTEMPTS = 3;
 const int RECONNECT_DELAY_MS = 2000;
-const wchar_t MAIN_WINDOW_TITLE[] = L"IRPffmpeg v1.2.4";
+const wchar_t MAIN_WINDOW_TITLE[] = L"IRPffmpeg v2.0.0.1";
 
-#define ID_TIMER_IMAGE_URL 3
 #define ID_TIMER_METADATA 4
 #define IDT_COVER_RESTORE 5
 #define IDT_TRACK_TOAST_HIDE 6
@@ -75,9 +81,6 @@ HWND g_hBtnPlayPause, g_hBtnStop, g_hBtnOpen, g_hBtnPrev, g_hBtnNext;
 HWND g_hVolumeButton;
 HWND g_hLabelVolume, g_hLabelTreble, g_hLabelBass;
 HWND g_hNowPlayingBar = NULL;
-static ULONG_PTR g_volumeGdiplusToken = 0;
-static const std::wstring kPlayIcon = L"▶ ";
-static const std::wstring kPlaylistPlayingIcon = L"\u29BF ";
 
 // ------------------------------- 
 // Global variables for Audio Logic
@@ -86,12 +89,14 @@ std::atomic<bool> running(false);
 std::atomic_bool g_suppressFfmpegDecoderLog(false);
 std::atomic_bool g_audioStreamInfoAllowed(false);
 std::atomic_bool g_enableDebugLogFile(false);// true - включить логирование в файл debug_log.txt, false - отключить
-std::string current_track;
 std::string current_metadata;
 std::mutex metadata_mutex;
 std::mutex g_coverFileMutex;
-std::vector<std::string> track_history;
-std::atomic<bool> g_stopImageThread(false);
+struct FluentHistoryEntry {
+    std::wstring title;
+    wchar_t time[6];
+};
+static std::vector<FluentHistoryEntry> g_fluentHistory;
 
 std::thread g_playbackControlThread;
 
@@ -107,6 +112,9 @@ std::atomic<float> current_volume(0.5f);
 std::atomic<float> current_eq_gain(10.0f);
 std::atomic<float> current_eq_gain_bass(2.0f);
 std::atomic<unsigned long> g_playbackGeneration(0);
+static unsigned long g_trackMetadataGeneration = 0;
+static unsigned long g_stationArtworkGeneration = 0;
+static std::wstring g_displayedStationArtworkUrl;
 bool g_enableStereoWidth = true;
 bool g_enableSpeechIntelligibilityCompressor = false;
 bool g_enableLufsGainNormalizer = false;
@@ -130,45 +138,114 @@ std::string g_currentUrl;
 
 std::atomic_bool g_quit_flag(false);
 
-std::thread g_imageUrlThread;
-std::atomic<bool> g_bIsImageUrlThreadRunning(false);
 std::atomic<bool> g_playbackThreadRunning(false);
-CRITICAL_SECTION g_url_vec_cs;
 
-int g_currentlyPlayingIndex = -1;
-static int g_previousStationIndex = -1;
-// очередь запросов для единственного control-потока
-static std::vector<std::string> g_controlVector;
+enum class PlaybackRequestKind { Radio, Local, Stop };
+struct PlaybackRequest {
+    PlaybackRequestKind kind = PlaybackRequestKind::Stop;
+    unsigned long generation = 0;
+    std::string url;
+    std::wstring path;
+};
+static std::vector<PlaybackRequest> g_controlVector;
 static std::mutex ControlVectorMutex;
 static std::atomic<bool> g_controlThreadRunning(false);
 static std::mutex g_stopPlaybackMutex;
 
 // -------------------------------
-static HFONT hButtonFont = NULL; // Font for button icons
 static HFONT hListboxFont = NULL; // Font for listbox items
-static HFONT hNowPlayingTitleFont = NULL;
 static HIMAGELIST g_hPlaylistRowHeightImageList = NULL;
 const int TITLE_HEIGHT = 0;
-extern const int alwaysVisibleExtent = 1024; // pixels
-extern const int maxVisibleExtent = 2048;    // pixels
 
 bool rec_is_flac = false;
 
-// Глобальный вектор для хранения плейлиста
-static std::vector<PlaylistItem> playlist;
+struct RadioPlaylist {
+    std::vector<PlaylistItem> stations;
+    std::wstring selectedUrl;
+    PlaylistFileText text;
+    BY_HANDLE_FILE_INFORMATION version{};
+    unsigned revision = 0;
+    bool loaded = false;
+    bool loading = false;
+    bool unavailable = false;
+};
+struct PlaylistPathLess {
+    bool operator()(const std::wstring& left, const std::wstring& right) const
+    {
+        return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    }
+};
+struct RadioStationRef {
+    std::wstring playlistPath, url;
+    int rowHint = -1;
+};
+static std::map<std::wstring, RadioPlaylist, PlaylistPathLess> g_stationPlaylists;
+static std::vector<std::wstring> g_stationPlaylistPaths;
+static std::wstring g_openStationPlaylist;
+static std::wstring g_lastStationPlaylist;
+static std::wstring g_restoreStationPlaylistPath;
+static RadioStationRef g_activeRadio, g_previousRadio;
+static PlaylistItem g_activeRadioFallback;
+static unsigned g_stationPlaylistRevision = 0;
+
+struct PlaylistLoadRequest {
+    std::wstring path;
+    unsigned revision = 0;
+};
+struct PlaylistLoadResult : PlaylistLoadRequest {
+    BY_HANDLE_FILE_INFORMATION version{};
+    std::vector<PlaylistItem> stations;
+    PlaylistFileText text;
+    bool readable = false;
+};
+static std::thread g_stationPlaylistLoader;
+static std::mutex g_stationPlaylistLoadMutex;
+static std::condition_variable g_stationPlaylistLoadWake;
+static std::deque<PlaylistLoadRequest> g_stationPlaylistLoadJobs;
+static std::vector<PlaylistLoadResult> g_stationPlaylistLoadResults;
+static bool g_stationPlaylistLoaderStopping = false;
+
 struct PlaylistNameResolvedPayload {
-    unsigned long generation = 0;
-    int index = -1;
-    std::wstring url;
-    std::wstring name;
+    std::wstring path, url, name;
+    unsigned revision = 0;
 };
 static std::thread g_playlistNameResolveThread;
-static std::atomic<bool> g_stopPlaylistNameResolveThread(false);
-static std::atomic<unsigned long> g_playlistNameResolveGeneration(0);
+static std::mutex g_playlistNameMutex;
+static std::condition_variable g_playlistNameWake;
+static std::deque<PlaylistNameResolvedPayload> g_playlistNameJobs;
+static bool g_playlistNamesStopping = false;
 static std::mutex g_ffmpegStatusMutex;
 static std::string g_lastFfmpegStatusRaw;
 static std::string g_lastFfmpegLogRaw;
 static std::wstring g_nowPlayingTitle;
+static bool g_localMode = false;
+static bool g_localInProgress = false;
+static bool g_localAutoAdvance = false;
+static bool g_localAdvanceOnError = false;
+static LocalTrackQueue g_localQueue;
+static LocalTrackInfo g_localNowPlaying;
+static bool g_localTrackInfoReady = false;
+static unsigned long g_localGeneration = 0;
+static int g_localElapsedSeconds = 0;
+
+struct LocalBrowseRow {
+    std::wstring path, name;
+    bool isFolder = false;
+    LocalTrackInfo info;
+    bool probed = false;
+};
+static std::wstring g_openLocalFolder;
+static std::vector<LocalBrowseRow> g_localRows;
+static std::unordered_map<std::wstring, size_t> g_localRowByPath;
+static std::deque<size_t> g_localThumbnailOrder;
+static std::vector<std::wstring> g_unavailableLocalFolders;
+static unsigned g_localFolderRevision = 0;
+static bool g_localFolderLoading = false;
+enum class LocalFolderRestore { Pending, Loading, Done };
+static LocalFolderRestore g_localFolderRestore = LocalFolderRestore::Pending;
+static int g_localProbeTop = -1;
+static std::wstring g_localFolderSelection;
+static std::wstring g_localSubfolderToSelect;
 static std::wstring g_nowPlayingStatus = L"Остановлено";
 static std::wstring g_nowPlayingStreamInfo;
 static std::wstring g_nowPlayingElapsed;
@@ -197,43 +274,119 @@ static void SetupMainDialogTooltips(HWND hDlg);
 // формат: "Global\\{GUID}")
 #define SINGLE_INSTANCE_MUTEX_NAME L"Global\\IRPffmpegInstanceMutex_1"
 
-static void SanitizeM3ULine(std::string& text)
+static RadioPlaylist* FindRadioPlaylist(const std::wstring& path)
 {
-    for (char& ch : text) {
-        if (ch == '\r' || ch == '\n') {
-            ch = ' ';
-        }
+    const auto found = g_stationPlaylists.find(path);
+    return found == g_stationPlaylists.end() ? nullptr : &found->second;
+}
+
+static const std::vector<PlaylistItem>& ViewedStations()
+{
+    static const std::vector<PlaylistItem> empty;
+    const auto* viewed = FindRadioPlaylist(g_openStationPlaylist);
+    return viewed && viewed->loaded ? viewed->stations : empty;
+}
+
+static int FindStationRow(const std::vector<PlaylistItem>& stations, const std::wstring& url, int rowHint = -1)
+{
+    if (url.empty()) return -1;
+    if (rowHint >= 0 && rowHint < static_cast<int>(stations.size()) && stations[rowHint].url == url) return rowHint;
+    const auto found = std::find_if(stations.begin(), stations.end(), [&](const auto& station) {
+        return station.url == url;
+    });
+    return found == stations.end() ? -1 : static_cast<int>(found - stations.begin());
+}
+
+static int ViewedPlayingRow()
+{
+    return SameLocalPath(g_activeRadio.playlistPath, g_openStationPlaylist)
+        ? FindStationRow(ViewedStations(), g_activeRadio.url, g_activeRadio.rowHint) : -1;
+}
+
+static PlaylistItem* ActiveStation()
+{
+    if (g_activeRadio.url.empty()) return nullptr;
+    if (auto* active = FindRadioPlaylist(g_activeRadio.playlistPath); active && active->loaded) {
+        const int row = FindStationRow(active->stations, g_activeRadio.url, g_activeRadio.rowHint);
+        if (row >= 0) return &active->stations[row];
     }
+    return &g_activeRadioFallback;
+}
+
+static void SaveAppSettings()
+{
+    StationPlaylistCatalog catalog;
+    catalog.lastOpened = g_lastStationPlaylist;
+    catalog.lastRadioPlaylist = g_activeRadio.playlistPath;
+    catalog.lastRadioUrl = g_activeRadio.url;
+    for (const auto& path : g_stationPlaylistPaths) {
+        const auto& entry = g_stationPlaylists.at(path);
+        catalog.entries.push_back({ path, entry.selectedUrl, entry.stations });
+    }
+    static const std::vector<PlaylistItem> empty;
+    const auto* legacy = FindRadioPlaylist(kDefaultStationPlaylist);
+    const auto& stations = legacy ? legacy->stations : empty;
+    savePlaylistToDat(L"app.dat", stations, legacy ? FindStationRow(stations, legacy->selectedUrl) : -1, catalog);
+}
+
+static std::wstring NormalizeStationPlaylistPath(const std::wstring& path)
+{
+    if (path == kDefaultStationPlaylist) return path;
+    if (path.empty() || path.size() > kLocalMaxPathChars || path.find(L'\0') != std::wstring::npos) return {};
+    const auto file = std::filesystem::path(path).lexically_normal().make_preferred();
+    if (!file.is_absolute() || !SameLocalPath(file.extension().native(), L".m3u")) return {};
+    std::error_code ec;
+    const auto legacy = std::filesystem::absolute(kDefaultStationPlaylist, ec).lexically_normal().make_preferred();
+    return !ec && SameLocalPath(file.native(), legacy.native()) ? kDefaultStationPlaylist : file.native();
+}
+
+static bool ReadPlaylistVersion(const std::wstring& path, BY_HANDLE_FILE_INFORMATION& version)
+{
+    const HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const bool ok = GetFileInformationByHandle(file, &version) &&
+        !(version.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    CloseHandle(file);
+    return ok;
+}
+
+static bool SamePlaylistVersion(const BY_HANDLE_FILE_INFORMATION& a, const BY_HANDLE_FILE_INFORMATION& b)
+{
+    return a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+        a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow &&
+        a.nFileSizeHigh == b.nFileSizeHigh && a.nFileSizeLow == b.nFileSizeLow &&
+        CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0;
 }
 
 static bool SavePlaylistToM3U(const std::wstring& filename, const std::vector<PlaylistItem>& items)
 {
-    std::ofstream file(filename, std::ios::binary | std::ios::trunc);
-    if (!file.is_open()) {
-        std::wstring msg = L"Could not write playlist file: " + filename;
-        MessageBoxW(g_hMainWnd, msg.c_str(), L"File Error", MB_OK | MB_ICONERROR);
-        return false;
+    auto* entry = FindRadioPlaylist(filename);
+    if (!entry || !entry->loaded || entry->loading || !entry->text.editable) return false;
+    const auto unchanged = [&] {
+        BY_HANDLE_FILE_INFORMATION current{};
+        return ReadPlaylistVersion(filename, current) && SamePlaylistVersion(entry->version, current);
+    };
+    if (!unchanged()) return false;
+    const auto bytes = SerializeStationPlaylist(items, entry->text);
+    if (bytes.empty() || bytes.size() > MAXDWORD) return false;
+    const auto temp = filename + L".irp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+        std::to_wstring(GetTickCount64()) + L".tmp";
+    const HANDLE output = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (output == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool complete = WriteFile(output, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+        written == bytes.size() && FlushFileBuffers(output);
+    const bool closed = CloseHandle(output) != FALSE;
+    BY_HANDLE_FILE_INFORMATION staged{};
+    if (complete && closed && ReadPlaylistVersion(temp, staged) && unchanged() &&
+        MoveFileExW(temp.c_str(), filename.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        entry->version = staged;
+        return true;
     }
-
-    file << "#EXTM3U\n";
-    for (const PlaylistItem& item : items) {
-        std::string name = wstring_to_utf8(item.name);
-        std::string url = wstring_to_utf8(item.url);
-        SanitizeM3ULine(name);
-        SanitizeM3ULine(url);
-
-        file << "#EXTINF:-1," << name << "\n";
-        file << url << "\n";
-    }
-
-    file.flush();
-    if (!file.good()) {
-        std::wstring msg = L"Failed to save playlist file: " + filename;
-        MessageBoxW(g_hMainWnd, msg.c_str(), L"File Error", MB_OK | MB_ICONERROR);
-        return false;
-    }
-
-    return true;
+    DeleteFileW(temp.c_str());
+    return false;
 }
 // -------------------------------
 // Callbacks and Helpers
@@ -283,12 +436,15 @@ void PostFfmpegStatus(const std::wstring& status)
     }
 }
 
-static void InvalidateNowPlayingBar(HWND hDlg)
+static void RefreshCoverTrackLabels(HWND hDlg, bool redraw);
+
+static void InvalidateNowPlayingBar(HWND hDlg, bool redrawCover = true)
 {
     HWND hBar = GetDlgItem(hDlg, IDC_STATIC_NOW_PLAYING_BAR);
     if (hBar) {
         InvalidateRect(hBar, NULL, FALSE);
     }
+    RefreshCoverTrackLabels(hDlg, redrawCover);
     CompactModeInvalidateTitle();
 }
 
@@ -296,8 +452,7 @@ static void UpdatePlayPauseButtonIcon(HWND hDlg)
 {
     HWND hButton = GetDlgItem(hDlg, IDC_BUTTON_PP);
     if (hButton) {
-        InvalidateRect(hButton, NULL, TRUE);
-        UpdateWindow(hButton);
+        InvalidateRect(hButton, nullptr, FALSE);
     }
 }
 
@@ -346,31 +501,32 @@ static bool ShouldEnsureForeground(HWND hWnd)
         IsWindowVisible(hWnd);
 }
 
-static std::wstring GetPlaylistDisplayName(int index)
+static std::wstring GetPlaylistDisplayName(const PlaylistItem& station)
 {
-    if (index < 0 || index >= static_cast<int>(playlist.size())) {
-        return std::wstring();
-    }
-
     if (g_enableIcyStationNameUpdates &&
-        !playlist[index].disable_name_icy &&
-        !playlist[index].name_icy.empty()) {
-        return playlist[index].name_icy;
+        !station.disable_name_icy && !station.name_icy.empty()) {
+        return station.name_icy;
     }
+    return station.name;
+}
 
-    return playlist[index].name;
+static std::wstring GetRecordingStationName(const PlaylistItem& station)
+{
+    auto name = GetPlaylistDisplayName(station);
+    return name == station.url ? std::wstring{} : name;
 }
 
 static std::wstring GetNowPlayingTitleText()
 {
+    if (g_localMode) {
+        if (g_localNowPlaying.artist.empty()) return g_localNowPlaying.title;
+        return g_localNowPlaying.artist + L" - " + g_localNowPlaying.title;
+    }
     if (!g_nowPlayingTitle.empty()) {
         return g_nowPlayingTitle;
     }
 
-    if (g_currentlyPlayingIndex >= 0 &&
-        g_currentlyPlayingIndex < static_cast<int>(playlist.size())) {
-        return GetPlaylistDisplayName(g_currentlyPlayingIndex);
-    }
+    if (const auto* station = ActiveStation()) return GetPlaylistDisplayName(*station);
 
     return Tr("nowplaying.no_data", L"Нет данных о треке");
 }
@@ -1047,32 +1203,54 @@ static bool IsTransientPlaybackStatus(const std::wstring& status)
     return false;
 }
 
-static std::wstring GetNowPlayingBarText()
+struct NowPlayingBarState {
+    std::wstring text;
+    bool live = false;
+};
+
+static std::wstring FormatPlaybackTime(int seconds)
 {
+    wchar_t text[24] = {};
+    if (seconds >= 3600) swprintf_s(text, L"%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    else swprintf_s(text, L"%02d:%02d", seconds / 60, seconds % 60);
+    return text;
+}
+
+static NowPlayingBarState GetNowPlayingBarState()
+{
+    const bool isRunning = g_localMode ? g_localInProgress : running.load();
+    const bool showLufsStatus =
+        g_enableLufsGainNormalizer && isRunning && !g_lufsNormalizerStatus.empty();
+    if (g_localMode) {
+        if (!g_nowPlayingStatus.empty()) return { g_nowPlayingStatus };
+        auto barText = FormatPlaybackTime(g_localElapsedSeconds);
+        if (g_localNowPlaying.durationSeconds > 0) {
+            barText += L" / " + FormatPlaybackTime(g_localNowPlaying.durationSeconds);
+        }
+        if (showLufsStatus) {
+            barText += L"   " + g_lufsNormalizerStatus;
+        }
+        return { std::move(barText), false };
+    }
     const bool appendBadServerDataStatus =
         g_nowPlayingStatus == TrString("status.skipping_bad_server_data", L"Пропускаем битые данные от сервера...") ||
         g_nowPlayingStatus == L"Пропускаем битые данные от сервера..." ||
         g_nowPlayingStatus == L"Skipping corrupted data from server...";
-    const bool showStreamInfo =
-        !appendBadServerDataStatus &&
-        g_audioStreamInfoAllowed.load() &&
-        !g_nowPlayingStreamInfo.empty();
+    const bool streamInfoReady = g_audioStreamInfoAllowed.load() && !g_nowPlayingStreamInfo.empty();
+    const bool showStreamInfo = !appendBadServerDataStatus && streamInfoReady;
     const bool showLimiterStatus =
-        g_enableLimiterGainRider && running.load() && !g_limiterRiderStatus.empty();
-    const bool showLufsStatus =
-        g_enableLufsGainNormalizer && running.load() && !g_lufsNormalizerStatus.empty();
+        g_enableLimiterGainRider && isRunning && !g_limiterRiderStatus.empty();
 
     if (!appendBadServerDataStatus && IsTransientPlaybackStatus(g_nowPlayingStatus)) {
-        return g_nowPlayingStatus;
+        return { g_nowPlayingStatus };
     }
 
     std::wstring barText;
 
     if ((showStreamInfo || appendBadServerDataStatus || showLimiterStatus || showLufsStatus) &&
-        running.load() &&
+        isRunning &&
         !g_nowPlayingElapsed.empty()) {
-        barText = kPlayIcon;//barText = L"▷ ";
-        barText += g_nowPlayingElapsed;
+        barText = g_nowPlayingElapsed;
     }
 
     if (showLimiterStatus) {
@@ -1107,7 +1285,7 @@ static std::wstring GetNowPlayingBarText()
         barText = g_nowPlayingStatus.empty() ? TrString("status.stopped", L"Остановлено") : g_nowPlayingStatus;
     }
 
-    return barText;
+    return { std::move(barText), isRunning && streamInfoReady };
 }
 
 static std::wstring GetCompactModeTitleText()
@@ -1117,12 +1295,12 @@ static std::wstring GetCompactModeTitleText()
 
 static std::wstring GetCompactModeElapsedText()
 {
-    return g_nowPlayingElapsed;
+    return g_localMode ? FormatPlaybackTime(g_localElapsedSeconds) : g_nowPlayingElapsed;
 }
 
 static bool IsCompactModePlaybackRunning()
 {
-    return running.load();
+    return g_localMode ? g_localInProgress : running.load();
 }
 
 static void RefreshCompactModeTooltips(HWND hDlg)
@@ -1130,8 +1308,13 @@ static void RefreshCompactModeTooltips(HWND hDlg)
     SetupMainDialogTooltips(hDlg);
 }
 
+static void LayoutFluentMainWindow(HWND hDlg);
+static void ShowSelectedMainList(HWND hDlg);
+
 static void InvalidateCompactModeNormalText(HWND hDlg)
 {
+    LayoutFluentMainWindow(hDlg);
+    ShowSelectedMainList(hDlg);
     InvalidateNowPlayingBar(hDlg);
 }
 
@@ -1303,12 +1486,44 @@ static void ApplySettingsDialogLanguage(HWND hDlg)
     SetDlgItemTextW(hDlg, IDC_CHECK_SHOW_TRACK_TOAST, Tr("settings.program.show_track_toast", L" В трее и компактном режиме показывать обложку"));
     SetDlgItemTextW(hDlg, IDC_CHECK_COMPACT_ALWAYS_ON_TOP, Tr("settings.program.compact_always_on_top", L" Компактный режим поверх всех окон"));
     SetDlgItemTextW(hDlg, IDC_CHECK_COMPACT_WITHOUT_SPECTRUM, Tr("settings.program.compact_without_spectrum", L" Без спектрограммы в компактном режиме"));
+    SetDlgItemTextW(hDlg, IDC_STATIC_SPECTRUM_STYLE, Tr("settings.spectrum.style", L"Вид спектра:"));
+    if (HWND combo = GetDlgItem(hDlg, IDC_COMBO_SPECTRUM_STYLE)) {
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        const SpectrumStyle current = GetShowCQTStyle();
+        const auto addStyle = [&](SpectrumStyle style, const wchar_t* label) {
+            const LRESULT row = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+            if (row < 0) return;
+            SendMessageW(combo, CB_SETITEMDATA, row, static_cast<LPARAM>(style));
+            if (style == current) SendMessageW(combo, CB_SETCURSEL, row, 0);
+        };
+        addStyle(SpectrumStyle::Segments, Tr("settings.spectrum.segments", L"Сегменты"));
+        addStyle(SpectrumStyle::Fire, Tr("settings.spectrum.fire", L"Огонь"));
+    }
 }
 
 static void ApplyMainDialogLanguage(HWND hDlg)
 {
     if (hDlg) {
         SetWindowTextW(hDlg, MAIN_WINDOW_TITLE);
+        SetDlgItemTextW(hDlg, IDC_BUTTON_VOLUME, Tr("tooltip.volume", L"Громкость"));
+        if (const HWND tabs = GetDlgItem(hDlg, IDC_MAIN_LIST_TABS)) {
+            std::wstring labels[] = { TrString("main.stations", L"Радиостанции"),
+                TrString("main.history", L"История треков"), TrString("main.folders", L"Папки") };
+            for (int i = 0; i < static_cast<int>(_countof(labels)); ++i) {
+                auto& label = labels[i];
+                CharUpperBuffW(label.data(), static_cast<DWORD>(label.size()));
+                TCITEMW item = {};
+                item.mask = TCIF_TEXT;
+                item.pszText = label.data();
+                if (i < TabCtrl_GetItemCount(tabs)) TabCtrl_SetItem(tabs, i, &item);
+                else TabCtrl_InsertItem(tabs, i, &item);
+            }
+            InvalidateRect(tabs, nullptr, FALSE);
+        }
+        if (g_openLocalFolder.empty()) SetDlgItemTextW(hDlg, IDC_FOLDER_LABEL, Tr("main.folders", L"Папки"));
+        if (g_openStationPlaylist.empty()) SetDlgItemTextW(hDlg, IDC_PLAYLIST_LABEL, Tr("playlists.title", L"Плейлисты"));
+        InvalidateNowPlayingBar(hDlg);
+        InvalidateRect(hDlg, nullptr, FALSE);
         if (g_nowPlayingStatus == L"Остановлено" || g_nowPlayingStatus == L"Stopped") {
             g_nowPlayingStatus = TrString("status.stopped", L"Остановлено");
             InvalidateNowPlayingBar(hDlg);
@@ -1320,16 +1535,31 @@ static void ApplyMainDialogLanguage(HWND hDlg)
 static void SetupMainDialogTooltips(HWND hDlg)
 {
     HWND hTooltip = CreateTooltipWindow(hDlg);
-    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_PP), Tr("tooltip.play_stop", L"Воспроизвести или остановить текущую станцию"));
-    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_REV), Tr("tooltip.prev_station", L"Перейти к предыдущей станции в списке"));
-    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_FORV), Tr("tooltip.next_station", L"Перейти к следующей станции в списке"));
-    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_PREVIOUS_STATION), Tr("tooltip.previous_station", L"Вернуться к ранее звучавшей станции"));
+    const bool fileControls = g_localMode;
+    const std::wstring previous = fileControls ? TrString("tooltip.local_previous", L"Предыдущий файл") :
+        TrString("tooltip.previous_station", L"Вернуться к ранее звучавшей станции");
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_PP), fileControls ?
+        Tr("tooltip.local_play_stop", L"Воспроизвести или остановить файл") :
+        Tr("tooltip.play_stop", L"Воспроизвести или остановить текущую станцию"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_REV), fileControls ? previous.c_str() :
+        Tr("tooltip.prev_station", L"Перейти к предыдущей станции в списке"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_FORV), fileControls ?
+        Tr("tooltip.local_next", L"Следующий файл") :
+        Tr("tooltip.next_station", L"Перейти к следующей станции в списке"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_PREVIOUS_STATION), previous.c_str());
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_REC), Tr("tooltip.record", L"Начать или остановить запись текущего потока"));
-    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_VOLUME), Tr("tooltip.volume", L"Громкость"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_VOLUME),
+        Tr("tooltip.volume", L"Громкость: левый клик тише, правый громче. Можно перетащить бегунок или использовать колесо и стрелки."));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_EQ), Tr("tooltip.equalizer", L"Открыть шестиполосный параметрический эквалайзер"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_ST_SETTING), Tr("tooltip.settings", L"Открыть настройки программы"));
-    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_COMPACT_PREVIOUS), Tr("tooltip.previous_station", L"Вернуться к ранее звучавшей станции"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_COMPACT_PREVIOUS), previous.c_str());
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_COMPACT_RESTORE), Tr("tooltip.compact.restore", L"Вернуться в обычный режим"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_FOLDER_ADD), Tr("folders.add", L"Добавить папку"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_FOLDER_BACK), Tr("folders.back", L"На уровень вверх"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_FOLDER_REFRESH), Tr("folders.refresh", L"Обновить содержимое папки"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_PLAYLIST_ADD), Tr("playlists.add", L"Добавить плейлист"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_PLAYLIST_BACK), Tr("playlists.back", L"К списку плейлистов"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_PLAYLIST_REFRESH), Tr("playlists.refresh", L"Обновить плейлист"));
 }
 
 static void SetupSettingsDialogTooltips(HWND hDlg)
@@ -1347,6 +1577,7 @@ static void SetupSettingsDialogTooltips(HWND hDlg)
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_SHOW_TRACK_TOAST), Tr("tooltip.program.show_track_toast", L"Когда программа в трее или компактном режиме, показывать обложку при смене трека"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_COMPACT_ALWAYS_ON_TOP), Tr("tooltip.program.compact_always_on_top", L"В компактном режиме держать окно поверх других окон"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_COMPACT_WITHOUT_SPECTRUM), Tr("tooltip.program.compact_without_spectrum", L"Скрыть спектрограмму в компактном режиме и оставить строку текущего трека с кнопками"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_COMBO_SPECTRUM_STYLE), Tr("tooltip.spectrum.style", L"Выбрать вид спектра для обычного и компактного режимов."));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDOK), Tr("tooltip.settings.ok", L"Сохранить настройки и закрыть окно"));
 }
 
@@ -1435,88 +1666,731 @@ extern "C" BOOL CALLBACK SetChildFontProc(HWND hChild, LPARAM lParam) {
 
 // Function prototypes
 void StartPlaybackThread(const char* url);
+static unsigned long QueuePlaybackRequest(PlaybackRequest request);
 void StopPlayback(bool resetDisplayedBitrate);
 static void StopPlaybackAsync();
 void UpdatePlayingIndicator(int oldIndex, int newIndex);
+static void ActivateStationPlaylistRow(HWND hDlg, int row);
+static void OpenStationPlaylist(HWND hDlg, std::wstring path, bool refresh = false);
 void PlayAtIndex(int index, bool resetReconnect = true);
-void StopPlaylistNameResolveThread();
-void StartPlaylistNameResolveThread();
 //для управления таймером метаданных
 void StartMetadataTimer();
 void StopMetadataTimer();
 
-static void MatchPlaylistRowHeightToHistory(HWND hListView, HWND hHistory)
+struct FluentPalette {
+    COLORREF paper, panel, ink, subtle, line, accent, selected, onAccent;
+    bool highContrast = false;
+};
+
+static FluentPalette g_fluent = {};
+static UINT g_fluentDpi = 96;
+static HFONT g_hFluentSmallFont = nullptr;
+static HFONT g_hFluentListHeadingFont = nullptr;
+static HFONT g_hFluentHistoryTimeFont = nullptr;
+static HFONT g_hFluentStationNameFont = nullptr;
+static HFONT g_hFluentVolumeFont = nullptr;
+static HFONT g_hCompactTextFont = nullptr;
+static HBRUSH g_hFluentPaper = nullptr;
+static ULONG_PTR g_fluentGdiToken = 0;
+static constexpr int kFluentVolumeLead = 24;
+static constexpr int kFluentVolumeTrail = 43;
+static constexpr int kFluentTopPadding = 14;
+static constexpr int kFluentSidePadding = 8;
+static constexpr int kFluentListOutlineRadius = 6;
+static constexpr int kFluentListTabHeight = 32;
+static constexpr bool kDrawFluentFocusRect = false;
+static constexpr int kFluentListTabGap = 4;
+static constexpr int kFluentListTabTopInset = 2;
+static constexpr int kFluentListTabBottomInset = 5;
+static constexpr int kFluentStatusHeight = 27;
+static constexpr int kFluentTransportButtonHeight = 32;
+static constexpr int kFluentTransportTopMargin = 16;
+static constexpr int kFluentTransportBottomMargin = 8;
+static constexpr int kFluentRowHeight = 22;
+static constexpr int kFluentStationThumbnail = 64;
+static constexpr wchar_t kTrackThumbnailPlaceholderGlyph[] = L"\uE8D6";
+static constexpr int kFluentStationRowHeight = kFluentStationThumbnail + 8;
+static constexpr int kFluentFolderButtonSize = 34;
+static constexpr int kFluentFolderToolbarHeight = 38;
+static RECT g_fluentListPane = {};
+struct StationThumbnailEntry {
+    std::vector<uint32_t> pixels;
+    ULONGLONG retryAfter = 0;
+    bool freshPlaybackArtwork = false;
+};
+static constexpr ULONGLONG kStationLogoRetryDelayMs = 60'000;
+static std::map<std::wstring, StationThumbnailEntry> g_stationLogos;
+static std::map<std::wstring, StationThumbnailEntry> g_stationTrackCovers;
+static std::map<std::wstring, StationThumbnailEntry> g_stationSearchedLogos;
+static std::vector<StationThumbnailRequest> g_visibleThumbnailRequests;
+
+static int FluentPx(int pixels)
 {
-    if (!hListView || !hHistory || g_hPlaylistRowHeightImageList) {
+    return MulDiv(pixels, g_fluentDpi, 96);
+}
+
+static int FluentLargePx(int pixels)
+{
+    return MulDiv(pixels, 13 * g_fluentDpi, 960);
+}
+
+static int FluentMainCoverWidth(int clientWidth)
+{
+    return (clientWidth - 3 * FluentPx(kFluentSidePadding)) * 53 / 100;
+}
+
+static void ApplyFluentPalette(HWND hDlg)
+{
+    DWORD light = 1;
+    DWORD size = sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+
+    HIGHCONTRASTW contrast = { sizeof(contrast) };
+    const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    if (highContrast) {
+        g_fluent = { GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_BTNFACE),
+            GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_BTNSHADOW),
+            GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_HIGHLIGHTTEXT), true };
+    }
+    else if (light) {
+        g_fluent = { RGB(250,251,252), RGB(240,243,244), RGB(22,35,41),
+            RGB(83,100,106), RGB(220,228,230), RGB(7,109,128), RGB(221,234,237), RGB(250,251,252) };
+    }
+    else {
+        g_fluent = { RGB(28,33,37), RGB(35,42,47), RGB(240,245,244),
+            RGB(174,189,191), RGB(59,71,75), RGB(123,215,229), RGB(39,55,60), RGB(28,33,37) };
+    }
+
+    if (g_hFluentPaper) DeleteObject(g_hFluentPaper);
+    g_hFluentPaper = CreateSolidBrush(g_fluent.paper);
+    SetFluentSurfaceColor(g_fluent.paper);
+    const BOOL darkCaption = !light && !highContrast;
+    DwmSetWindowAttribute(hDlg, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkCaption, sizeof(darkCaption));
+    const COLORREF caption = highContrast ? 0xFFFFFFFF : g_fluent.paper;
+    const COLORREF captionText = highContrast ? 0xFFFFFFFF : g_fluent.ink;
+    DwmSetWindowAttribute(hDlg, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
+    DwmSetWindowAttribute(hDlg, 36 /* DWMWA_TEXT_COLOR */, &captionText, sizeof(captionText));
+    ListView_SetBkColor(GetDlgItem(hDlg, IDC_LIST_URL), g_fluent.paper);
+    ListView_SetTextColor(GetDlgItem(hDlg, IDC_LIST_URL), g_fluent.ink);
+    RedrawWindow(hDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+static COLORREF MixFluentColors(COLORREF color, COLORREF base, int strength)
+{
+    const auto blend = [strength](int channel, int background) {
+        return (channel * strength + background * (100 - strength)) / 100;
+    };
+    return RGB(blend(GetRValue(color), GetRValue(base)), blend(GetGValue(color), GetGValue(base)),
+        blend(GetBValue(color), GetBValue(base)));
+}
+
+struct FluentHighlight {
+    COLORREF fill, ink;
+};
+
+static FluentHighlight GetFluentHighlight(bool hot, bool pressed = false)
+{
+    if (g_fluent.highContrast) return { g_fluent.accent, g_fluent.onAccent };
+    const int strength = pressed ? 36 : hot ? 28 : 20;
+    return { MixFluentColors(g_fluent.accent, g_fluent.paper, strength), g_fluent.ink };
+}
+
+static HFONT CreateFluentFont(int pixelHeight, int weight = FW_NORMAL)
+{
+    return CreateFontW(-pixelHeight, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
+
+static void FillFluentRect(HDC dc, const RECT& rc, COLORREF color)
+{
+    const COLORREF old = SetDCBrushColor(dc, color);
+    FillRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetDCBrushColor(dc, old);
+}
+
+static void DrawFluentText(HDC dc, RECT rc, const wchar_t* text, HFONT font, COLORREF color, UINT align = DT_LEFT)
+{
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+    const auto oldFont = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+    const int oldMode = SetBkMode(dc, TRANSPARENT);
+    const COLORREF oldColor = SetTextColor(dc, color);
+    DrawTextW(dc, text, -1, &rc, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SetTextColor(dc, oldColor);
+    SetBkMode(dc, oldMode);
+    SelectObject(dc, oldFont);
+}
+
+static void AddFluentRoundedRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
+{
+    const float diameter = (std::min)({ 2 * radius, rect.Width, rect.Height });
+    const float rightArc = rect.X + rect.Width - diameter;
+    const float bottomArc = rect.Y + rect.Height - diameter;
+    path.AddArc(rect.X, rect.Y, diameter, diameter, 180, 90);
+    path.AddArc(rightArc, rect.Y, diameter, diameter, 270, 90);
+    path.AddArc(rightArc, bottomArc, diameter, diameter, 0, 90);
+    path.AddArc(rect.X, bottomArc, diameter, diameter, 90, 90);
+    path.CloseFigure();
+}
+
+static void FillFluentShape(HDC dc, const RECT& rc, COLORREF color, int radius)
+{
+    const LONG width = rc.right - rc.left;
+    const LONG height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0) return;
+    if (!g_fluentGdiToken || radius <= 0) {
+        FillFluentRect(dc, rc, color);
         return;
     }
 
-    const LRESULT historyRowHeight = SendMessageW(hHistory, LB_GETITEMHEIGHT, 0, 0);
-    if (historyRowHeight == LB_ERR || historyRowHeight <= 0) {
-        return;
-    }
+    Gdiplus::GraphicsPath path;
+    AddFluentRoundedRect(path, { static_cast<float>(rc.left), static_cast<float>(rc.top),
+        static_cast<float>(width), static_cast<float>(height) }, static_cast<float>(radius));
 
-    g_hPlaylistRowHeightImageList = ImageList_Create(
-        1, static_cast<int>(historyRowHeight), ILC_COLOR32, 1, 1);
-    if (g_hPlaylistRowHeightImageList) {
-        ListView_SetImageList(hListView, g_hPlaylistRowHeightImageList, LVSIL_SMALL);
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    Gdiplus::SolidBrush brush(Gdiplus::Color(255, GetRValue(color), GetGValue(color), GetBValue(color)));
+    graphics.FillPath(&brush, &path);
+}
+
+static std::wstring g_coverTrackTitle;
+static std::wstring g_coverTrackSubtitle;
+static constexpr COLORREF kCoverPlaceholderFill = RGB(17, 22, 21);
+static constexpr COLORREF kCoverPlaceholderInk = RGB(192, 213, 216);
+static constexpr wchar_t kCoverPlaceholderGlyph[] = L"\uE95E";
+static std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> g_coverLabelsTexture(nullptr, SDL_DestroyTexture);
+static int g_coverLabelsWidth = 0;
+static int g_coverLabelsHeight = 0;
+
+void ReleaseMainCoverTrackLabels()
+{
+    g_coverLabelsTexture.reset();
+}
+
+static void RefreshCoverTrackLabels(HWND hDlg, bool redraw)
+{
+    // Keep the current caption while the next local file still has only a provisional name.
+    if (g_localMode && !g_localTrackInfoReady) return;
+
+    std::wstring title = GetNowPlayingTitleText();
+    std::wstring subtitle;
+    if (g_localMode) {
+        title = g_localNowPlaying.title;
+        subtitle = g_localNowPlaying.artist;
+        if (!g_localNowPlaying.album.empty()) {
+            if (!subtitle.empty()) subtitle += L" \u00B7 ";
+            subtitle += g_localNowPlaying.album;
+        }
+    }
+    else {
+        const auto separator = g_nowPlayingTitle.find(L" - ");
+        if (separator != std::wstring::npos && separator > 0 && separator + 3 < title.size()) {
+            subtitle = title.substr(0, separator);
+            title.erase(0, separator + 3);
+        }
+        if (!g_nowPlayingTitle.empty()) {
+            const auto* active = ActiveStation();
+            const std::wstring station = active ? GetPlaylistDisplayName(*active) : std::wstring{};
+            if (!station.empty()) {
+                if (!subtitle.empty()) subtitle += L" \u00B7 ";
+                subtitle += station;
+            }
+        }
+    }
+    if (title == g_coverTrackTitle && subtitle == g_coverTrackSubtitle) return;
+
+    g_coverTrackTitle = std::move(title);
+    g_coverTrackSubtitle = std::move(subtitle);
+    g_coverLabelsTexture.reset();
+    if (!redraw || CompactModeIsActive() || !IsWindowVisible(hDlg) || IsIconic(hDlg)) return;
+    if (getCoverRendererWindow()) {
+        redrawCoverImage(hDlg);
+    }
+    else if (HWND cover = GetDlgItem(hDlg, IDC_STATIC_IMG)) {
+        InvalidateRect(cover, nullptr, FALSE);
     }
 }
 
-static void FitPlaylistHeightToFiveRows(HWND hDlg, HWND hListView)
+static void PaintCoverTrackLabels(Gdiplus::Graphics& graphics, int width, int height)
 {
-    if (!hDlg || !hListView || ListView_GetItemCount(hListView) <= 0) {
-        return;
+    const float inset = static_cast<float>(FluentPx(12));
+    const float padX = static_cast<float>(FluentPx(10));
+    const float padY = static_cast<float>(FluentPx(4));
+    const float maxTextWidth = width - 2 * (inset + padX);
+    if (maxTextWidth <= 0) return;
+
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    Gdiplus::SolidBrush background(Gdiplus::Color(0xE0DDEAEDu));
+    Gdiplus::SolidBrush titleForeground(Gdiplus::Color(0xFF153A3Au));
+    Gdiplus::SolidBrush subtitleForeground(Gdiplus::Color(0xFF365656u));
+
+    Gdiplus::StringFormat format;
+    format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    float bottom = height - inset;
+    const auto drawLabel = [&](const std::wstring& text, int size, bool allowWrap,
+        const Gdiplus::Brush& foreground) {
+        if (text.empty()) return;
+        const Gdiplus::Font font(L"Segoe UI", static_cast<float>(size), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        if (font.GetLastStatus() != Gdiplus::Ok) return;
+        const int length = static_cast<int>(text.size());
+        format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsLineLimit);
+        Gdiplus::RectF measured;
+        graphics.MeasureString(text.c_str(), length, &font, Gdiplus::PointF(), &format, &measured);
+        const float preferredWidth = std::ceil(measured.Width) + FluentPx(2);
+        const float textWidth = (std::min)(preferredWidth, maxTextWidth);
+        const float lineHeight = std::ceil(font.GetHeight(&graphics)) + 1;
+        const bool wrap = allowWrap && preferredWidth > maxTextWidth && bottom >= lineHeight * 2 + 2 * padY;
+        const float textHeight = wrap ? lineHeight * 2 : lineHeight;
+        const float top = bottom - textHeight - 2 * padY;
+        if (top < 0) return;
+
+        Gdiplus::GraphicsPath path;
+        AddFluentRoundedRect(path, { inset, top, textWidth + 2 * padX, bottom - top },
+            static_cast<float>(FluentPx(12)));
+        graphics.FillPath(&background, &path);
+        if (wrap) format.SetFormatFlags(Gdiplus::StringFormatFlagsLineLimit);
+        graphics.DrawString(text.c_str(), length, &font,
+            { inset + padX, top + padY, textWidth, textHeight }, &format, &foreground);
+        bottom = top - FluentPx(4);
+    };
+    drawLabel(g_coverTrackSubtitle, FluentPx(16), false, subtitleForeground);
+    drawLabel(g_coverTrackTitle, FluentPx(19), true, titleForeground);
+}
+
+void DrawMainCoverTrackLabels(SDL_Renderer* renderer, int width, int height)
+{
+    if (!g_fluentGdiToken || width <= 0 || height <= 0 || g_coverTrackTitle.empty()) return;
+    const int overlayHeight = (std::min)(height, FluentPx(112));
+    if (!g_coverLabelsTexture || width != g_coverLabelsWidth || overlayHeight != g_coverLabelsHeight) {
+        // Draw only the caption area. SDL composites its alpha over the current cover.
+        std::vector<Uint32> pixels(static_cast<size_t>(width) * overlayHeight, 0);
+        const int stride = width * static_cast<int>(sizeof(Uint32));
+        Gdiplus::Bitmap bitmap(width, overlayHeight, stride, PixelFormat32bppARGB,
+            reinterpret_cast<BYTE*>(pixels.data()));
+        if (bitmap.GetLastStatus() != Gdiplus::Ok) return;
+        {
+            Gdiplus::Graphics graphics(&bitmap);
+            PaintCoverTrackLabels(graphics, width, overlayHeight);
+        }
+        decltype(g_coverLabelsTexture) texture(
+            SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, width, overlayHeight),
+            SDL_DestroyTexture);
+        if (!texture || SDL_UpdateTexture(texture.get(), nullptr, pixels.data(), stride) != 0 ||
+            SDL_SetTextureBlendMode(texture.get(), SDL_BLENDMODE_BLEND) != 0) return;
+        g_coverLabelsTexture = std::move(texture);
+        g_coverLabelsWidth = width;
+        g_coverLabelsHeight = overlayHeight;
+    }
+    const SDL_Rect bounds = { 0, height - overlayHeight, width, overlayHeight };
+    SDL_RenderCopy(renderer, g_coverLabelsTexture.get(), nullptr, &bounds);
+}
+
+bool DrawMainCoverPlaceholder(SDL_Renderer* renderer, int width, int height)
+{
+    if (SDL_SetRenderDrawColor(renderer, GetRValue(kCoverPlaceholderFill), GetGValue(kCoverPlaceholderFill),
+            GetBValue(kCoverPlaceholderFill), 255) != 0 || SDL_RenderClear(renderer) != 0) return false;
+    if (!g_fluentGdiToken) return true;
+
+    const int side = (std::min)({ width, height, FluentLargePx(32) });
+    if (side <= 0) return true;
+    const int stride = side * static_cast<int>(sizeof(Uint32));
+    std::vector<Uint32> pixels(static_cast<size_t>(side) * side, 0);
+    Gdiplus::Bitmap bitmap(side, side, stride, PixelFormat32bppARGB, reinterpret_cast<BYTE*>(pixels.data()));
+    if (bitmap.GetLastStatus() != Gdiplus::Ok) return true;
+    {
+        Gdiplus::Graphics graphics(&bitmap);
+        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        DrawUiIcon(graphics, { 0, 0, side, side }, kCoverPlaceholderGlyph[0],
+            static_cast<float>(FluentLargePx(16)), kCoverPlaceholderInk);
     }
 
-    RECT itemRect = {};
-    RECT listRect = {};
-    RECT listClientRect = {};
-    HWND hSpectrum = GetDlgItem(hDlg, IDC_STATIC_SDL);
-    HWND hNowPlayingBar = GetDlgItem(hDlg, IDC_STATIC_NOW_PLAYING_BAR);
-    RECT spectrumRect = {};
-    RECT nowPlayingRect = {};
-    if (!hSpectrum || !hNowPlayingBar ||
-        !ListView_GetItemRect(hListView, 0, &itemRect, LVIR_BOUNDS) ||
-        !GetWindowRect(hListView, &listRect) ||
-        !GetClientRect(hListView, &listClientRect) ||
-        !GetWindowRect(hSpectrum, &spectrumRect) ||
-        !GetWindowRect(hNowPlayingBar, &nowPlayingRect)) {
-        return;
+    const std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> glyph(
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, side, side),
+        SDL_DestroyTexture);
+    if (glyph && SDL_UpdateTexture(glyph.get(), nullptr, pixels.data(), stride) == 0 &&
+        SDL_SetTextureBlendMode(glyph.get(), SDL_BLENDMODE_BLEND) == 0) {
+        const SDL_Rect bounds = { (width - side) / 2, (height - side) / 2, side, side };
+        SDL_RenderCopy(renderer, glyph.get(), nullptr, &bounds);
+    }
+    return true;
+}
+
+bool DrawMainCoverOutline(SDL_Renderer* renderer, int width, int height, int radius)
+{
+    if (width <= 1 || height <= 1) return true;
+
+    std::vector<Uint32> pixels(static_cast<size_t>(width) * height, 0);
+    const int stride = width * static_cast<int>(sizeof(Uint32));
+    {
+        Gdiplus::Bitmap bitmap(width, height, stride, PixelFormat32bppARGB,
+            reinterpret_cast<BYTE*>(pixels.data()));
+        if (bitmap.GetLastStatus() != Gdiplus::Ok) return false;
+        Gdiplus::Graphics graphics(&bitmap);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+
+        constexpr float strokeWidth = 1.0f;
+        constexpr float inset = strokeWidth / 2.0f;
+        const Gdiplus::RectF bounds(inset, inset, width - strokeWidth, height - strokeWidth);
+        const float outerRadius = static_cast<float>((std::min)({ radius, width / 2, height / 2 }));
+        Gdiplus::GraphicsPath path;
+        if (outerRadius > inset) {
+            AddFluentRoundedRect(path, bounds, outerRadius - inset);
+        }
+        else {
+            path.AddRectangle(bounds);
+        }
+
+        Gdiplus::Pen pen(Gdiplus::Color(191, GetRValue(g_fluent.line),
+            GetGValue(g_fluent.line), GetBValue(g_fluent.line)), strokeWidth);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        if (graphics.DrawPath(&pen, &path) != Gdiplus::Ok) return false;
     }
 
-    MapWindowPoints(HWND_DESKTOP, hDlg, reinterpret_cast<POINT*>(&listRect), 2);
-    MapWindowPoints(HWND_DESKTOP, hDlg, reinterpret_cast<POINT*>(&spectrumRect), 2);
-    MapWindowPoints(HWND_DESKTOP, hDlg, reinterpret_cast<POINT*>(&nowPlayingRect), 2);
+    const std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> texture(
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, width, height),
+        SDL_DestroyTexture);
+    return texture && SDL_UpdateTexture(texture.get(), nullptr, pixels.data(), stride) == 0 &&
+        SDL_SetTextureBlendMode(texture.get(), SDL_BLENDMODE_BLEND) == 0 &&
+        SDL_RenderCopy(renderer, texture.get(), nullptr, nullptr) == 0;
+}
 
-    constexpr int kVisibleRows = 5;
-    const int rowHeight = itemRect.bottom - itemRect.top;
-    if (rowHeight <= 0) {
-        return;
+static void DrawFluentListOutline(HDC dc, const RECT& rc, int radius)
+{
+    if (g_fluentGdiToken && rc.right - rc.left > 1 && rc.bottom - rc.top > 1) {
+        Gdiplus::GraphicsPath path;
+        AddFluentRoundedRect(path, { rc.left + 0.5f, rc.top + 0.5f,
+            static_cast<float>(rc.right - rc.left - 1), static_cast<float>(rc.bottom - rc.top - 1) },
+            static_cast<float>(radius));
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(g_fluent.line),
+            GetGValue(g_fluent.line), GetBValue(g_fluent.line)), 1.0f);
+        graphics.DrawPath(&pen, &path);
+    }
+    else {
+        const COLORREF oldColor = SetDCBrushColor(dc, g_fluent.line);
+        FrameRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        SetDCBrushColor(dc, oldColor);
+    }
+}
+
+static int FluentStationRowHeight(HWND list)
+{
+    RECT row = {};
+    return ListView_GetItemRect(list, 0, &row, LVIR_BOUNDS)
+        ? row.bottom - row.top : FluentPx(kFluentStationRowHeight);
+}
+
+static void InvalidateStationRow(HWND list, int index)
+{
+    RECT row = {}, client = {};
+    if (!list || index < 0 || !ListView_GetItemRect(list, index, &row, LVIR_BOUNDS) ||
+        !GetClientRect(list, &client)) return;
+    row.left = client.left;
+    row.right = client.right;
+    if (IntersectRect(&row, &row, &client)) InvalidateRect(list, &row, FALSE);
+}
+
+static void LayoutBrowseToolbar(HWND hDlg, int listId, int add, int back, int refresh, int label, bool inside)
+{
+    RECT list{};
+    if (!GetWindowRect(GetDlgItem(hDlg, listId), &list)) return;
+    MapWindowPoints(HWND_DESKTOP, hDlg, reinterpret_cast<POINT*>(&list), 2);
+    const int buttonSize = FluentPx(kFluentFolderButtonSize);
+    const int toolbarHeight = FluentPx(kFluentFolderToolbarHeight);
+    const int y = list.top - toolbarHeight + (toolbarHeight - buttonSize) / 2;
+    const int refreshX = list.left + buttonSize + FluentPx(4);
+    const int labelX = (inside ? refreshX : list.left) + buttonSize + FluentPx(8);
+    const auto place = [&](int id, int x, int width) {
+        SetWindowPos(GetDlgItem(hDlg, id), nullptr, x, y, width, buttonSize, SWP_NOACTIVATE | SWP_NOZORDER);
+    };
+    place(add, list.left, buttonSize);
+    place(back, list.left, buttonSize);
+    place(refresh, refreshX, buttonSize);
+    place(label, labelX, (std::max)(1, static_cast<int>(list.right) - labelX - FluentPx(6)));
+}
+
+static void LayoutLocalFolderToolbar(HWND hDlg)
+{
+    LayoutBrowseToolbar(hDlg, IDC_FOLDER_LIST, IDC_FOLDER_ADD, IDC_FOLDER_BACK,
+        IDC_FOLDER_REFRESH, IDC_FOLDER_LABEL, !g_openLocalFolder.empty());
+}
+
+static void LayoutStationPlaylistToolbar(HWND hDlg)
+{
+    LayoutBrowseToolbar(hDlg, IDC_PLAYLIST_LIST, IDC_PLAYLIST_ADD, IDC_PLAYLIST_BACK,
+        IDC_PLAYLIST_REFRESH, IDC_PLAYLIST_LABEL, !g_openStationPlaylist.empty());
+}
+
+static void ShowSelectedMainList(HWND hDlg)
+{
+    if (CompactModeIsActive()) return;
+    const HWND tabs = GetDlgItem(hDlg, IDC_MAIN_LIST_TABS);
+    const int tab = TabCtrl_GetCurSel(tabs);
+    const bool stationTab = tab <= 0;
+    const bool insidePlaylist = !g_openStationPlaylist.empty();
+    const bool folderTab = tab == 2;
+    const bool insideFolder = !g_openLocalFolder.empty();
+    if (folderTab) LayoutLocalFolderToolbar(hDlg);
+    if (stationTab) LayoutStationPlaylistToolbar(hDlg);
+    const auto show = [&](int id, bool visible) {
+        const HWND control = GetDlgItem(hDlg, id);
+        if (!visible && GetFocus() == control) SetFocus(tabs);
+        ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+    };
+    show(IDC_LIST_URL, stationTab && insidePlaylist);
+    show(IDC_PLAYLIST_LIST, stationTab && !insidePlaylist);
+    show(IDC_PLAYLIST_ADD, stationTab && !insidePlaylist);
+    show(IDC_PLAYLIST_BACK, stationTab && insidePlaylist);
+    show(IDC_PLAYLIST_REFRESH, stationTab && insidePlaylist);
+    show(IDC_PLAYLIST_LABEL, stationTab);
+    auto playlistLabel = insidePlaylist ? std::filesystem::path(g_openStationPlaylist).filename().wstring() :
+        TrString("playlists.title", L"Плейлисты");
+    if (const auto* entry = FindRadioPlaylist(g_openStationPlaylist); entry && entry->loaded && entry->unavailable) {
+        playlistLabel += L" \u00B7 " + TrString("playlists.refresh_error", L"Не удалось обновить");
+    }
+    SetDlgItemTextW(hDlg, IDC_PLAYLIST_LABEL, playlistLabel.c_str());
+    show(IDC_LIST2, tab == 1);
+    show(IDC_FOLDER_LIST, folderTab);
+    show(IDC_FOLDER_LABEL, folderTab);
+    show(IDC_FOLDER_ADD, folderTab && !insideFolder);
+    show(IDC_FOLDER_BACK, folderTab && insideFolder);
+    show(IDC_FOLDER_REFRESH, folderTab && insideFolder);
+    const std::wstring label = insideFolder ? std::filesystem::path(g_openLocalFolder).filename().wstring() :
+        Tr("main.folders", L"Папки");
+    SetDlgItemTextW(hDlg, IDC_FOLDER_LABEL, label.empty() ? g_openLocalFolder.c_str() : label.c_str());
+    InvalidateRect(tabs, nullptr, FALSE);
+    InvalidateRect(hDlg, &g_fluentListPane, FALSE);
+}
+
+static RECT FluentListTabBounds(const RECT& area, int index, int count)
+{
+    const int width = area.right - area.left;
+    if (count <= 0 || width < count) return {};
+    const int gaps = count - 1;
+    const int gap = gaps ? (std::min)(FluentPx(kFluentListTabGap), (width - count) / gaps) : 0;
+    const int tabWidth = (width - gap * gaps) / count;
+    const int gapWidth = width - tabWidth * count;
+    const int left = area.left + index * tabWidth + (gaps ? index * gapWidth / gaps : 0);
+    return { left, area.top + FluentPx(kFluentListTabTopInset),
+        left + tabWidth, area.bottom - FluentPx(kFluentListTabBottomInset) };
+}
+
+static void PaintFluentListTabs(HWND tabs, HDC dc, const RECT& area)
+{
+    FillFluentRect(dc, area, g_fluent.paper);
+
+    POINT cursor = {};
+    const bool hasCursor = GetCursorPos(&cursor) && ScreenToClient(tabs, &cursor);
+    const int selected = TabCtrl_GetCurSel(tabs);
+    const int focused = kDrawFluentFocusRect && GetFocus() == tabs &&
+        !(SendMessageW(tabs, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) ? TabCtrl_GetCurFocus(tabs) : -1;
+    const int count = TabCtrl_GetItemCount(tabs);
+    for (int i = 0; i < count; ++i) {
+        RECT bounds = FluentListTabBounds(area, i, count);
+        if (IsRectEmpty(&bounds)) continue;
+        const bool active = i == selected;
+        const bool hovered = hasCursor && PtInRect(&bounds, cursor);
+        const auto highlight = GetFluentHighlight(hovered);
+        FillFluentShape(dc, bounds, active ? highlight.fill :
+            hovered ? g_fluent.selected : g_fluent.panel, FluentPx(kFluentMediaCornerRadius));
+
+        wchar_t label[128] = {};
+        TCITEMW item = {};
+        item.mask = TCIF_TEXT;
+        item.pszText = label;
+        item.cchTextMax = static_cast<int>(_countof(label));
+        TabCtrl_GetItem(tabs, i, &item);
+        RECT text = bounds;
+        InflateRect(&text, -FluentPx(4), 0);
+        DrawFluentText(dc, text, label, active ? g_hFluentListHeadingFont : hListboxFont,
+            active ? highlight.ink : hovered ? g_fluent.ink : g_fluent.subtle, DT_CENTER);
+        if (i == focused) {
+            InflateRect(&bounds, -FluentPx(3), -FluentPx(3));
+            DrawFocusRect(dc, &bounds);
+        }
+    }
+}
+
+static LRESULT CALLBACK FluentListTabsProc(HWND tabs, UINT msg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR)
+{
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT paint = {};
+        const HDC dc = BeginPaint(tabs, &paint);
+        RECT area = {};
+        GetClientRect(tabs, &area);
+        const HDC buffer = CreateCompatibleDC(dc);
+        const HBITMAP bitmap = buffer && !IsRectEmpty(&area) ?
+            CreateCompatibleBitmap(dc, area.right, area.bottom) : nullptr;
+        if (bitmap) {
+            const HGDIOBJ old = SelectObject(buffer, bitmap);
+            PaintFluentListTabs(tabs, buffer, area);
+            BitBlt(dc, 0, 0, area.right, area.bottom, buffer, 0, 0, SRCCOPY);
+            SelectObject(buffer, old);
+            DeleteObject(bitmap);
+        }
+        else PaintFluentListTabs(tabs, dc, area);
+        if (buffer) DeleteDC(buffer);
+        EndPaint(tabs, &paint);
+        return 0;
+    }
+    if (msg == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT leave = { sizeof(leave), TME_LEAVE, tabs, 0 };
+        TrackMouseEvent(&leave);
+    }
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK) {
+        RECT area = {};
+        GetClientRect(tabs, &area);
+        const POINT cursor = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        lParam = MAKELPARAM(-1, -1);
+        const int count = TabCtrl_GetItemCount(tabs);
+        // Translate the painted button to the native tab to keep its selection behavior.
+        for (int i = 0; i < count; ++i) {
+            const RECT bounds = FluentListTabBounds(area, i, count);
+            if (!PtInRect(&bounds, cursor)) continue;
+            RECT native = {};
+            if (TabCtrl_GetItemRect(tabs, i, &native)) {
+                lParam = MAKELPARAM((native.left + native.right) / 2, (native.top + native.bottom) / 2);
+            }
+            break;
+        }
+    }
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(tabs, FluentListTabsProc, subclassId);
+    const LRESULT result = DefSubclassProc(tabs, msg, wParam, lParam);
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_UPDATEUISTATE ||
+        msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE || msg == WM_ENABLE || msg == TCM_SETCURSEL) {
+        InvalidateRect(tabs, nullptr, FALSE);
+    }
+    return result;
+}
+
+static void LayoutFluentMainWindow(HWND hDlg)
+{
+    RECT rc = {};
+    GetClientRect(hDlg, &rc);
+    const int margin = FluentPx(kFluentTopPadding);
+    const int sidePadding = FluentPx(kFluentSidePadding);
+    const int gap = FluentPx(10);
+    const int tabHeight = FluentPx(kFluentListTabHeight);
+    const int statusHeight = FluentLargePx(kFluentStatusHeight);
+    const int buttonHeight = FluentLargePx(kFluentTransportButtonHeight);
+    const int transportTopMargin = FluentPx(kFluentTransportTopMargin);
+    const int transportBottomMargin = FluentPx(kFluentTransportBottomMargin);
+    HWND list = GetDlgItem(hDlg, IDC_LIST_URL);
+    const int stationRowHeight = FluentStationRowHeight(list);
+    const int measuredHistoryHeight = static_cast<int>(SendDlgItemMessageW(hDlg, IDC_LIST2, LB_GETITEMHEIGHT, 0, 0));
+    const int historyRowHeight = measuredHistoryHeight > 0 ? measuredHistoryHeight : FluentLargePx(kFluentRowHeight);
+    const int paneInset = FluentPx(3);
+    const int availableArtHeight = rc.bottom - margin - statusHeight - buttonHeight -
+        transportTopMargin - transportBottomMargin;
+    const int artSize = (std::min)(FluentMainCoverWidth(rc.right), availableArtHeight);
+    const int contentBottom = margin + artSize;
+    const int buttonY = contentBottom + transportTopMargin;
+    const int statusTop = buttonY + buttonHeight + transportBottomMargin;
+    const int listAndSpectrumHeight = artSize - gap - tabHeight - 2 * paneInset;
+    if (listAndSpectrumHeight <= 1 || stationRowHeight <= 0) return;
+    // Prefer five full station rows if the spectrum only needs a small height adjustment.
+    const int stationRows = std::clamp((listAndSpectrumHeight - FluentPx(78)) / stationRowHeight, 1, 5);
+    const int spectrumBudget = std::clamp(listAndSpectrumHeight - stationRows * stationRowHeight,
+        (std::min)(FluentPx(32), listAndSpectrumHeight - 1), FluentPx(90));
+    const int listRoom = listAndSpectrumHeight - spectrumBudget;
+    const int stationRoom = (std::max)(1, listRoom - FluentPx(kFluentFolderToolbarHeight));
+    const int stationsHeight = stationRoom < stationRowHeight ? stationRoom : stationRoom / stationRowHeight * stationRowHeight;
+    const int historyHeight = listRoom < historyRowHeight ? listRoom : listRoom / historyRowHeight * historyRowHeight;
+    const int tabsY = margin + spectrumBudget + gap;
+    const int spectrumHeight = tabsY - margin + FluentPx(kFluentListTabTopInset) -
+        FluentPx(kFluentListTabBottomInset);
+    const int paneY = tabsY + tabHeight;
+    const int rightX = sidePadding + artSize + sidePadding;
+    const int rightWidth = rc.right - sidePadding - rightX;
+    const int listX = rightX + paneInset;
+    const int listWidth = rightWidth - 2 * paneInset;
+    if (listWidth <= 0) return;
+    g_fluentListPane = { rightX, paneY, rightX + rightWidth, contentBottom };
+
+    const auto place = [&](int id, int x, int y, int w, int height) {
+        SetWindowPos(GetDlgItem(hDlg, id), nullptr, x, y, w, height, SWP_NOACTIVATE | SWP_NOZORDER);
+    };
+    place(IDC_STATIC_IMG, sidePadding, margin, artSize, artSize);
+    place(IDC_STATIC_SDL, rightX, margin, rightWidth, spectrumHeight);
+    place(IDC_MAIN_LIST_TABS, rightX, tabsY, rightWidth, tabHeight);
+    TabCtrl_SetItemSize(GetDlgItem(hDlg, IDC_MAIN_LIST_TABS),
+        (std::max)(1, (rightWidth - FluentPx(8)) / 3), tabHeight - FluentPx(4));
+    place(IDC_LIST2, listX, paneY + paneInset, listWidth, historyHeight);
+    const int folderY = paneY + paneInset;
+    const int folderToolbar = FluentPx(kFluentFolderToolbarHeight);
+    place(IDC_LIST_URL, listX, folderY + folderToolbar, listWidth, stationsHeight);
+    place(IDC_PLAYLIST_LIST, listX, folderY + folderToolbar, listWidth, stationsHeight);
+    place(IDC_FOLDER_LIST, listX, folderY + folderToolbar, listWidth,
+        (std::max)(1, static_cast<int>(g_fluentListPane.bottom) - folderY - folderToolbar - paneInset));
+    LayoutLocalFolderToolbar(hDlg);
+    LayoutStationPlaylistToolbar(hDlg);
+    place(IDC_STATIC_NOW_PLAYING_BAR, 0, statusTop, rc.right, statusHeight);
+
+    const int scrollWidth = GetSystemMetricsForDpi(SM_CXVSCROLL, g_fluentDpi);
+    const int columnWidth = listWidth - scrollWidth;
+    const HWND folders = GetDlgItem(hDlg, IDC_FOLDER_LIST);
+    if (columnWidth > 0 && ListView_GetColumnWidth(folders, 0) != columnWidth) {
+        const int topIndex = ListView_GetTopIndex(folders);
+        ListView_SetColumnWidth(folders, 0, columnWidth);
+        const int delta = topIndex - ListView_GetTopIndex(folders);
+        if (delta) ListView_Scroll(folders, 0, delta * FluentStationRowHeight(folders));
+    }
+    const HWND catalog = GetDlgItem(hDlg, IDC_PLAYLIST_LIST);
+    if (columnWidth > 0 && ListView_GetColumnWidth(catalog, 0) != columnWidth) {
+        ListView_SetColumnWidth(catalog, 0, columnWidth);
+    }
+    if (columnWidth > 0 && ListView_GetColumnWidth(list, 0) != columnWidth) {
+        const int topIndex = ListView_GetTopIndex(list);
+        ListView_SetColumnWidth(list, 0, columnWidth);
+        const int delta = topIndex - ListView_GetTopIndex(list);
+        if (delta) ListView_Scroll(list, 0, delta * FluentStationRowHeight(list));
     }
 
-    const int currentListHeight = listRect.bottom - listRect.top;
-    const int listClientHeight = listClientRect.bottom - listClientRect.top;
-    const int nonClientHeight = currentListHeight - listClientHeight;
-    const int targetListHeight = itemRect.top + kVisibleRows * rowHeight + nonClientHeight;
+    constexpr struct {
+        int id;
+        int width;
+    } controls[] = {
+        { IDC_BUTTON_VOLUME, 88 }, { IDC_BUTTON_REV, 32 }, { IDC_BUTTON_PP, 40 },
+        { IDC_BUTTON_FORV, 32 }, { IDC_BUTTON_PREVIOUS_STATION, 32 },
+        { IDC_BUTTON_REC, 32 }, { IDC_BUTTON_EQ, 32 }, { IDC_ST_SETTING, 32 }
+    };
+    const int buttonGap = FluentPx(8);
+    const int volumeLead = FluentLargePx(kFluentVolumeLead);
+    const int volumeTrail = FluentLargePx(kFluentVolumeTrail);
+    int controlsWidth = (static_cast<int>(_countof(controls)) - 1) * buttonGap + volumeLead + volumeTrail;
+    for (const auto& control : controls) controlsWidth += FluentLargePx(control.width);
 
-    constexpr int kInfoBarGap = 2;
-    const int gap = listRect.top - spectrumRect.bottom;
-    const int newListBottom = nowPlayingRect.top - kInfoBarGap;
-    const int newListTop = newListBottom - targetListHeight;
-    const int newSpectrumHeight = newListTop - gap - spectrumRect.top;
-    if (newSpectrumHeight <= 0) {
-        return;
+    const int centeredX = (static_cast<int>(rc.right) - controlsWidth) / 2;
+    int buttonX = (std::max)(FluentPx(12), centeredX);
+    for (const auto& control : controls) {
+        const bool isVolume = control.id == IDC_BUTTON_VOLUME;
+        const int width = FluentLargePx(control.width) + (isVolume ? volumeLead + volumeTrail : 0);
+        place(control.id, buttonX, buttonY, width, buttonHeight);
+        buttonX += width + buttonGap;
     }
+}
 
-    SetWindowPos(hSpectrum, nullptr,
-        spectrumRect.left, spectrumRect.top,
-        spectrumRect.right - spectrumRect.left, newSpectrumHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(hListView, nullptr,
-        listRect.left, newListTop,
-        listRect.right - listRect.left, targetListHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
+static void DrawFluentChrome(HWND hDlg, HDC dc)
+{
+    RECT rc = {};
+    GetClientRect(hDlg, &rc);
+    FillFluentRect(dc, rc, g_fluent.paper);
+
+    if (!IsRectEmpty(&g_fluentListPane)) {
+        DrawFluentListOutline(dc, g_fluentListPane, FluentPx(kFluentListOutlineRadius));
+    }
 }
 
 // Прототип функции обработки сообщений диалога
@@ -1559,58 +2433,74 @@ static void PositionPlayingStation(HWND hListView, int index)
     SendMessageW(hListView, WM_VSCROLL, MAKEWPARAM(SB_LINEDOWN, 0), 0);
 }
 
-void UpdatePlayingIndicator(int oldIndex, int newIndex) {
-    HWND hListView = GetDlgItem(g_hMainWnd, IDC_LIST_URL);
-    const std::wstring playIcon = kPlaylistPlayingIcon;
-
-    // Remove icon from old item
-    if (oldIndex != -1) {
-        wchar_t text[256] = { 0 };
-        ListView_GetItemText(hListView, oldIndex, 0, text, 256);
-        text[_countof(text) - 1] = L'\0';
-        std::wstring currentText(text, _countof(text) - 1);
-        if (currentText.rfind(playIcon, 0) == 0) { // check if starts with icon
-            std::wstring newText = currentText.substr(playIcon.length());
-            ListView_SetItemText(hListView, oldIndex, 0, (LPWSTR)newText.c_str());
-        }
-    }
-
-    // Add icon to new item
-    if (newIndex != -1) {
-        wchar_t text[256] = { 0 };   
-        ListView_GetItemText(hListView, newIndex, 0, text, 256);
-        text[_countof(text) - 1] = L'\0';
-        std::wstring currentText(text, _countof(text) - 1);
-        // check if icon is already there
-        if (currentText.rfind(playIcon, 0) != 0) {
-            std::wstring newText = playIcon + text;
-            ListView_SetItemText(hListView, newIndex, 0, (LPWSTR)newText.c_str());
-        }
-    }
+void UpdatePlayingIndicator(int oldIndex, int newIndex)
+{
+    HWND list = GetDlgItem(g_hMainWnd, IDC_LIST_URL);
+    InvalidateStationRow(list, oldIndex);
+    InvalidateStationRow(list, newIndex);
+    InvalidateNowPlayingBar(g_hMainWnd);
 }
 
-void PlayAtIndex(int index, bool resetReconnect) {
+static bool ShowMainArtwork(HWND hDlg, const char* filename,
+    CoverArtworkKind kind = CoverArtworkKind::TrackCover, bool notifyTrack = false,
+    const std::vector<uint8_t>* embedded = nullptr)
+{
+    const bool compact = CompactModeIsActive();
+    const bool loaded = getCoverRendererWindow() ?
+        reloadCoverTexture(filename, kind, embedded) : initCoverRenderer(hDlg, filename, kind, embedded);
+    if (!loaded) return false;
+
+    CompactModeInstallCoverSubclass(hDlg);
+    if (compact) {
+        if (HWND cover = getCoverRendererWindow()) ShowWindow(cover, SW_HIDE);
+    }
+    else {
+        ShowWindow(GetDlgItem(hDlg, IDC_STATIC_IMG), SW_HIDE);
+    }
+    const bool ready = compact || redrawCoverImage(hDlg);
+    if (notifyTrack && ready) ShowTrackToastIfNeeded(hDlg);
+    return true;
+}
+
+static bool ShowCachedStationArtwork(HWND hDlg, const std::wstring& url)
+{
+    const auto path = FindCachedStationArtwork(url);
+    if (path.empty() || !ShowMainArtwork(hDlg, path.c_str(), CoverArtworkKind::StationLogo)) return false;
+    g_displayedStationArtworkUrl = url;
+    return true;
+}
+
+static void PlayRadioStation(RadioStationRef target, bool resetReconnect = true)
+{
     HWND hListView = GetDlgItem(g_hMainWnd, IDC_LIST_URL);
-    if (!hListView) {
-        return;
-    }
+    if (!hListView || target.url.empty()) return;
+    auto* entry = FindRadioPlaylist(target.playlistPath);
+    if (!entry || !entry->loaded) return;
+    const int row = FindStationRow(entry->stations, target.url, target.rowHint);
+    const bool sameStation = SameLocalPath(g_activeRadio.playlistPath, target.playlistPath) &&
+        g_activeRadio.url == target.url;
+    if (row < 0 && !sameStation) return;
+    const PlaylistItem station = row >= 0 ? entry->stations[row] : g_activeRadioFallback;
+    const auto streamUrl = wstring_to_utf8(target.url);
+    if (streamUrl.empty()) return;
 
-    if (index < 0 || index >= static_cast<int>(playlist.size())) {
-        return;
+    const bool fromLocal = g_localMode;
+    if (fromLocal) {
+        g_localMode = g_localInProgress = g_localAutoAdvance = false;
+        g_localNowPlaying = {};
+        g_localTrackInfoReady = false;
+        g_nowPlayingTitle.clear();
+        g_displayedStationArtworkUrl.clear();
+        EnableWindow(GetDlgItem(g_hMainWnd, IDC_BUTTON_REC), TRUE);
+        SetupMainDialogTooltips(g_hMainWnd);
+        InvalidateRect(GetDlgItem(g_hMainWnd, IDC_FOLDER_LIST), nullptr, FALSE);
     }
-
-    const std::wstring& url = playlist[index].url;
-    if (url.empty()) {
-        return;
+    const int oldPlayingIndex = ViewedPlayingRow();
+    const bool stationChanged = fromLocal || !sameStation;
+    if (stationChanged) {
+        g_stationArtworkGeneration = 0;
     }
-
-    const int oldPlayingIndex = g_currentlyPlayingIndex;
-    const bool stationChanged = oldPlayingIndex != index;
-    if (stationChanged &&
-        oldPlayingIndex >= 0 &&
-        oldPlayingIndex < static_cast<int>(playlist.size())) {
-        g_previousStationIndex = oldPlayingIndex;
-    }
+    if (!sameStation && !g_activeRadio.url.empty()) g_previousRadio = g_activeRadio;
 
     if (stationChanged) {
         UpdatePlayingIndicator(oldPlayingIndex, -1);
@@ -1620,62 +2510,50 @@ void PlayAtIndex(int index, bool resetReconnect) {
         reconnect_attempts = 0;
     }
 
-    // Convert URL to char* for playback function
-    int required = WideCharToMultiByte(CP_UTF8, 0, url.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (required > 0) {
-        char* utf8 = new char[required];
-        WideCharToMultiByte(CP_UTF8, 0, url.c_str(), -1, utf8, required, nullptr, nullptr);
-        
-        StartPlaybackThread(utf8);
-        
-        delete[] utf8;
+    if (stationChanged && g_rec_semafor.load()) {
+        StopRecording();
+        StartRecording({}, GetRecordingStationName(station), streamUrl, g_playbackGeneration.load() + 1);
     }
-    // Update UI
-    if (stationChanged) {
-        UpdatePlayingIndicator(-1, index);
-        ListView_SetItemState(hListView, index,
-            LVIS_SELECTED | LVIS_FOCUSED,
-            LVIS_SELECTED | LVIS_FOCUSED);
+    entry->selectedUrl = target.url;
+    target.rowHint = row;
+    g_activeRadio = std::move(target);
+    g_activeRadioFallback = station;
+    StartPlaybackThread(streamUrl.c_str());
+    const int index = ViewedPlayingRow();
+    if (index >= 0 && (stationChanged || oldPlayingIndex != index)) {
+        UpdatePlayingIndicator(oldPlayingIndex, index);
+        ListView_SetItemState(hListView, index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetSelectionMark(hListView, index);
         PositionPlayingStation(hListView, index);
     }
-    g_currentlyPlayingIndex = index;
-    // Preserve the last track title when the same stream is restarted.
-    // Identical metadata is not posted again until the station changes tracks.
     if (stationChanged) {
         g_nowPlayingTitle.clear();
+        if (!ShowCachedStationArtwork(g_hMainWnd, g_activeRadio.url) && (fromLocal || !g_displayedStationArtworkUrl.empty())) {
+            g_displayedStationArtworkUrl.clear();
+            if (!ShowMainArtwork(g_hMainWnd, kCurrentTrackCoverFile)) {
+                resetCoverRenderer();
+                if (!CompactModeIsActive()) {
+                    HWND placeholder = GetDlgItem(g_hMainWnd, IDC_STATIC_IMG);
+                    ShowWindow(placeholder, SW_SHOWNA);
+                    InvalidateRect(placeholder, nullptr, FALSE);
+                }
+            }
+        }
     }
     InvalidateNowPlayingBar(g_hMainWnd);
-   
 }
 
-static void SetStationNameColumnWidth(HWND hListView)
+void PlayAtIndex(int index, bool resetReconnect)
 {
-    if (!hListView) return;
-
-    const int topIndex = ListView_GetTopIndex(hListView);
-
-    ListView_SetColumnWidth(hListView, 0, LVSCW_AUTOSIZE);
-    int width = ListView_GetColumnWidth(hListView, 0) + 56;
-    if (width < 204) width = 204;
-    if (width > 274) width = 274;
-    ListView_SetColumnWidth(hListView, 0, width);
-
-    const int currentTopIndex = ListView_GetTopIndex(hListView);
-    const UINT scrollCommand =
-        currentTopIndex < topIndex ? SB_LINEDOWN : SB_LINEUP;
-    for (int remaining =
-            topIndex > currentTopIndex
-                ? topIndex - currentTopIndex
-                : currentTopIndex - topIndex;
-        remaining > 0;
-        --remaining) {
-        SendMessageW(hListView, WM_VSCROLL, MAKEWPARAM(scrollCommand, 0), 0);
+    const auto& stations = ViewedStations();
+    if (index >= 0 && index < static_cast<int>(stations.size())) {
+        PlayRadioStation({ g_openStationPlaylist, stations[index].url, index }, resetReconnect);
     }
 }
 
 static HBITMAP CreateMenuGlyphBitmap(HWND hWnd, const wchar_t* glyph)
 {
-    if (!glyph || !hButtonFont) {
+    if (!glyph || !*glyph) {
         return nullptr;
     }
 
@@ -1695,25 +2573,7 @@ static HBITMAP CreateMenuGlyphBitmap(HWND hWnd, const wchar_t* glyph)
         FillRect(memDC, &rc, hBack);
         DeleteObject(hBack);
 
-        LOGFONTW lf = {};
-        HFONT hIconFont = hButtonFont;
-        if (GetObjectW(hButtonFont, sizeof(lf), &lf)) {
-            lf.lfHeight = -MulDiv(12, GetDeviceCaps(hdc, LOGPIXELSY), 72);
-            HFONT hSmallFont = CreateFontIndirectW(&lf);
-            if (hSmallFont) {
-                hIconFont = hSmallFont;
-            }
-        }
-
-        HFONT hOldFont = (HFONT)SelectObject(memDC, hIconFont);
-        SetBkMode(memDC, TRANSPARENT);
-        SetTextColor(memDC, RGB(35, 35, 35));
-        DrawTextW(memDC, glyph, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(memDC, hOldFont);
-
-        if (hIconFont != hButtonFont) {
-            DeleteObject(hIconFont);
-        }
+        DrawUiIcon(memDC, rc, *glyph, MulDiv(12, GetDeviceCaps(hdc, LOGPIXELSY), 72), RGB(35, 35, 35));
     }
 
     if (hOldBitmap) {
@@ -1740,229 +2600,1481 @@ static void SetMenuItemBitmapByCommand(HMENU hMenu, UINT commandId, HBITMAP hBit
     SetMenuItemInfoW(hMenu, commandId, FALSE, &mii);
 }
 
-static bool IsVolumeButtonPointInside(HWND hwnd, LPARAM lParam)
-{
-    RECT rc = {};
-    GetClientRect(hwnd, &rc);
-    const int x = GET_X_LPARAM(lParam);
-    const int y = GET_Y_LPARAM(lParam);
-    return x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom;
-}
-
 static void InvalidateVolumeButton()
 {
-    if (g_hVolumeButton) {
-        InvalidateRect(g_hVolumeButton, nullptr, FALSE);
+    if (!g_hVolumeButton) return;
+
+    const int value = static_cast<int>(std::lround(current_volume.load() * 100));
+    if (SendMessageW(g_hVolumeButton, TBM_GETPOS, 0, 0) != value) {
+        SendMessageW(g_hVolumeButton, TBM_SETPOS, TRUE, value);
     }
+    InvalidateRect(g_hVolumeButton, nullptr, FALSE);
 }
 
-static void AdjustMainVolumeFromButton(int steps)
+static void ApplyFluentVolume()
 {
-    constexpr float kVolumeStep = 0.05f;
-
-    float volume = current_volume.load();
-    volume += static_cast<float>(steps) * kVolumeStep;
-    volume = (std::max)(0.0f, (std::min)(1.0f, volume));
-    current_volume.store(volume);
-
-    UpdateFilterSettings();
+    const float volume = static_cast<float>(SendMessageW(g_hVolumeButton, TBM_GETPOS, 0, 0)) / 100.0f;
+    if (current_volume.exchange(volume) != volume) {
+        UpdateFilterSettings();
+    }
     InvalidateVolumeButton();
 }
 
-static LRESULT CALLBACK VolumeButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-    UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
+struct FluentVolumeRail {
+    RECT bounds;
+    int left;
+    int right;
+    int y;
+};
+
+static FluentVolumeRail GetFluentVolumeRail(HWND hwnd)
 {
-    UNREFERENCED_PARAMETER(uIdSubclass);
-    UNREFERENCED_PARAMETER(dwRefData);
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    const int left = static_cast<int>(rc.left) + FluentLargePx(kFluentVolumeLead);
+    const int right = static_cast<int>(rc.right) - FluentLargePx(kFluentVolumeTrail);
+    const int halfWidth = (std::max)(0, (right - left) / 2);
+    const int inset = (std::min)(FluentPx(12), halfWidth);
+    return { rc, left + inset, right - inset, static_cast<int>(rc.top + rc.bottom) / 2 };
+}
+
+enum class VolumeClick { None, Lower, Raise };
+
+static struct {
+    VolumeClick button = VolumeClick::None;
+    int startX = 0;
+    int dragOffset = 0;
+    int wheelRemainder = 0;
+    bool dragging = false;
+    bool hot = false;
+} g_fluentVolumeInput;
+
+static constexpr int kFluentVolumeStep = 5;
+
+static void SetFluentVolumePosition(HWND hwnd, int position)
+{
+    position = (std::clamp)(position, 0, 100);
+    if (SendMessageW(hwnd, TBM_GETPOS, 0, 0) == position) return;
+
+    SendMessageW(hwnd, TBM_SETPOS, FALSE, position);
+    ApplyFluentVolume();
+}
+
+static LRESULT CALLBACK FluentVolumeSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR)
+{
+    auto& input = g_fluentVolumeInput;
+    const auto position = [&] { return static_cast<int>(SendMessageW(hwnd, TBM_GETPOS, 0, 0)); };
+    const auto dragTo = [&](int x) {
+        const auto rail = GetFluentVolumeRail(hwnd);
+        if (rail.right > rail.left) {
+            const int start = (std::clamp)(x - input.dragOffset, rail.left, rail.right);
+            SetFluentVolumePosition(hwnd, MulDiv(start - rail.left, 100, rail.right - rail.left));
+        }
+    };
 
     switch (msg) {
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_MOUSEMOVE:
-        if (!GetPropW(hwnd, L"hot")) {
-            SetPropW(hwnd, L"hot", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(1)));
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        {
-            TRACKMOUSEEVENT tme = { sizeof(tme) };
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = hwnd;
-            TrackMouseEvent(&tme);
-        }
-        return 0;
-    case WM_MOUSELEAVE:
-        RemovePropW(hwnd, L"hot");
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
     case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
     case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK: {
+        if (input.button != VolumeClick::None) return 0;
+        const bool left = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK;
+        const auto rail = GetFluentVolumeRail(hwnd);
+        const int x = GET_X_LPARAM(lParam);
+        const int y = GET_Y_LPARAM(lParam);
+        const int thumbX = rail.left + MulDiv(position(), rail.right - rail.left, 100);
+        const int hit = FluentPx(10);
         SetFocus(hwnd);
         SetCapture(hwnd);
-        SetPropW(hwnd, L"pressed", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(msg == WM_RBUTTONDOWN ? 2 : 1)));
+        if (GetCapture() != hwnd) return 0;
+        input.button = left ? VolumeClick::Lower : VolumeClick::Raise;
+        input.startX = x;
+        input.dragOffset = std::abs(x - thumbX) <= hit && std::abs(y - rail.y) <= hit ? x - thumbX : 0;
+        input.dragging = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    }
+    case WM_MOUSEMOVE: {
+        const auto rail = GetFluentVolumeRail(hwnd);
+        const POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        const bool hot = PtInRect(&rail.bounds, point) != FALSE;
+        if (hot != input.hot) {
+            input.hot = hot;
+            if (hot) {
+                TRACKMOUSEEVENT tracking = { sizeof(tracking), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tracking);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (input.button == VolumeClick::Lower && GetCapture() == hwnd) {
+            // A left press becomes a drag only after intentional horizontal movement.
+            const int threshold = (std::max)(2, GetSystemMetricsForDpi(SM_CXDRAG, g_fluentDpi));
+            if (!input.dragging && std::abs(point.x - input.startX) >= threshold) {
+                input.dragging = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (input.dragging) dragTo(point.x);
+        }
+        break;
+    }
     case WM_LBUTTONUP:
-    case WM_RBUTTONUP:
-    {
-        const int pressedButton = static_cast<int>(reinterpret_cast<INT_PTR>(GetPropW(hwnd, L"pressed")));
-        RemovePropW(hwnd, L"pressed");
-        if (GetCapture() == hwnd) {
-            ReleaseCapture();
+    case WM_RBUTTONUP: {
+        const auto button = msg == WM_LBUTTONUP ? VolumeClick::Lower : VolumeClick::Raise;
+        if (input.button != button || GetCapture() != hwnd) return 0;
+        const POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        const auto rail = GetFluentVolumeRail(hwnd);
+        if (input.dragging) {
+            dragTo(point.x);
         }
-
-        const int releasedButton = (msg == WM_RBUTTONUP) ? 2 : 1;
-        if (pressedButton == releasedButton && IsVolumeButtonPointInside(hwnd, lParam)) {
-            AdjustMainVolumeFromButton(releasedButton == 2 ? -1 : 1);
+        else if (PtInRect(&rail.bounds, point)) {
+            SetFluentVolumePosition(hwnd, position() + (button == VolumeClick::Lower ? -kFluentVolumeStep : kFluentVolumeStep));
         }
-
+        input.button = VolumeClick::None;
+        input.dragging = false;
+        ReleaseCapture();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
-    case WM_MOUSEWHEEL:
-    {
-        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        int steps = delta / WHEEL_DELTA;
-        if (steps == 0 && delta != 0) {
-            steps = delta > 0 ? 1 : -1;
-        }
-        if (steps != 0) {
-            AdjustMainVolumeFromButton(steps);
-        }
+    case WM_MOUSEWHEEL: {
+        input.wheelRemainder += GET_WHEEL_DELTA_WPARAM(wParam);
+        const int steps = input.wheelRemainder / WHEEL_DELTA;
+        input.wheelRemainder %= WHEEL_DELTA;
+        if (steps != 0) SetFluentVolumePosition(hwnd, position() + steps * kFluentVolumeStep);
         return 0;
     }
+    case WM_MOUSELEAVE:
+        input.hot = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case WM_CANCELMODE:
+        if (GetCapture() == hwnd) ReleaseCapture();
+        break;
     case WM_CAPTURECHANGED:
-        RemovePropW(hwnd, L"pressed");
+        input.button = VolumeClick::None;
+        input.dragging = false;
         InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case WM_CONTEXTMENU:
         return 0;
-    case WM_KEYDOWN:
-        if (wParam == VK_LEFT || wParam == VK_DOWN) {
-            AdjustMainVolumeFromButton(-1);
-            return 0;
-        }
-        if (wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_SPACE || wParam == VK_RETURN) {
-            AdjustMainVolumeFromButton(1);
-            return 0;
-        }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+    case WM_UPDATEUISTATE:
+        InvalidateRect(hwnd, nullptr, FALSE);
         break;
     case WM_NCDESTROY:
-        RemovePropW(hwnd, L"hot");
-        RemovePropW(hwnd, L"pressed");
-        RemoveWindowSubclass(hwnd, VolumeButtonSubclassProc, 0);
-        break;
-    default:
+        input = {};
+        RemoveWindowSubclass(hwnd, FluentVolumeSubclassProc, subclassId);
         break;
     }
-
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
-static void EnsureVolumeGdiplusStarted()
+static void DrawFluentVolume(HWND hwnd, HDC target)
 {
-    if (g_volumeGdiplusToken != 0) {
-        return;
-    }
+    const auto rail = GetFluentVolumeRail(hwnd);
+    const int width = rail.bounds.right - rail.bounds.left;
+    const int height = rail.bounds.bottom - rail.bounds.top;
+    if (width <= 0 || height <= 0) return;
 
-    Gdiplus::GdiplusStartupInput input;
-    Gdiplus::GdiplusStartup(&g_volumeGdiplusToken, &input, nullptr);
-}
-
-static void ShutdownVolumeGdiplus()
-{
-    if (g_volumeGdiplusToken == 0) {
-        return;
-    }
-
-    Gdiplus::GdiplusShutdown(g_volumeGdiplusToken);
-    g_volumeGdiplusToken = 0;
-}
-
-static void DrawVolumeButton(const DRAWITEMSTRUCT* pDIS)
-{
-    HDC targetDc = pDIS->hDC;
-    RECT rc = pDIS->rcItem;
-    const int width = rc.right - rc.left;
-    const int height = rc.bottom - rc.top;
-    if (width <= 0 || height <= 0) {
-        return;
-    }
-
-    HDC bufferDc = CreateCompatibleDC(targetDc);
-    HBITMAP bufferBitmap = bufferDc ? CreateCompatibleBitmap(targetDc, width, height) : nullptr;
-    if (!bufferDc || !bufferBitmap) {
-        if (bufferBitmap) {
-            DeleteObject(bufferBitmap);
-        }
-        if (bufferDc) {
-            DeleteDC(bufferDc);
-        }
-        return;
-    }
-
-    HGDIOBJ oldBitmap = SelectObject(bufferDc, bufferBitmap);
-    RECT localRc = { 0, 0, width, height };
-
-    HBRUSH hBack = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
-    FillRect(bufferDc, &localRc, hBack);
-    DeleteObject(hBack);
-
-    const bool hot = GetPropW(pDIS->hwndItem, L"hot") != nullptr;
-
-    const float diameter = static_cast<float>((std::min)(width, height)) - 3.0f;
-    const float left = (static_cast<float>(width) - diameter) / 2.0f;
-    const float top = (static_cast<float>(height) - diameter) / 2.0f;
-    Gdiplus::RectF knobRect(left, top, diameter, diameter);
-
-    EnsureVolumeGdiplusStarted();
-    Gdiplus::Graphics graphics(bufferDc);
-    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-    graphics.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
-
-    Gdiplus::RectF ringRect = knobRect;
-    ringRect.Inflate(-3.6f, -3.6f);
-
-    const float normalizedVolume = (std::max)(0.0f, (std::min)(1.0f, current_volume.load()));
-    const float sweep = normalizedVolume * 270.0f;
-    const Gdiplus::Color accent = hot
-        ? Gdiplus::Color(255, 22, 118, 214)
-        : Gdiplus::Color(255, 45, 143, 224);
-    Gdiplus::Pen activeRingPen(accent, 3.6f);
-    activeRingPen.SetStartCap(Gdiplus::LineCapRound);
-    activeRingPen.SetEndCap(Gdiplus::LineCapRound);
-    if (sweep > 0.2f) {
-        graphics.DrawArc(&activeRingPen, ringRect, 135.0f, sweep);
-    }
-    graphics.Flush(Gdiplus::FlushIntentionFlush);
-
-    RECT textRect = {
-        static_cast<LONG>(std::floor(knobRect.X)),
-        static_cast<LONG>(std::floor(knobRect.Y)),
-        static_cast<LONG>(std::ceil(knobRect.X + knobRect.Width)),
-        static_cast<LONG>(std::ceil(knobRect.Y + knobRect.Height))
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = buffer ? CreateCompatibleBitmap(target, width, height) : nullptr;
+    HDC dc = bitmap ? buffer : target;
+    const auto oldBitmap = bitmap ? SelectObject(buffer, bitmap) : nullptr;
+    const int position = static_cast<int>(SendMessageW(hwnd, TBM_GETPOS, 0, 0));
+    const int x = rail.left + MulDiv(position, rail.right - rail.left, 100);
+    const int y = rail.y;
+    const int trackHeight = FluentPx(5);
+    const int trackTop = y - trackHeight / 2;
+    const int trackBottom = trackTop + trackHeight;
+    const int trackRadius = (trackHeight + 1) / 2;
+    const auto drawThumb = [&](int radius, COLORREF fill) {
+        FillFluentShape(dc, { x - radius, y - radius, x + radius, y + radius }, fill, radius);
     };
 
-    wchar_t volumeText[16] = {};
-    const int volumePercent = static_cast<int>(std::round(current_volume.load() * 100.0f));
-    swprintf_s(volumeText, L"%d", volumePercent);
+    FillFluentRect(dc, rail.bounds, g_fluent.paper);
+    DrawUiIcon(dc, { 0, 0, FluentLargePx(kFluentVolumeLead), height },
+        L'\uE995', FluentLargePx(16), g_fluent.ink);
+    const std::wstring percent = std::to_wstring(position) + L"%";
+    DrawFluentText(dc, { width - FluentLargePx(kFluentVolumeTrail) + FluentPx(6), 0, width, height },
+        percent.c_str(), g_hFluentVolumeFont, g_fluent.subtle);
+    const bool pressed = g_fluentVolumeInput.button != VolumeClick::None;
+    const bool keyboardFocus = GetFocus() == hwnd && !(SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+    if (g_fluentVolumeInput.hot || pressed || keyboardFocus) drawThumb(FluentPx(11), g_fluent.selected);
+    FillFluentShape(dc, { rail.left, trackTop, rail.right, trackBottom }, g_fluent.line, trackRadius);
+    FillFluentShape(dc, { rail.left, trackTop, x, trackBottom }, g_fluent.accent, trackRadius);
+    drawThumb(FluentPx(8), g_fluent.accent);
+    drawThumb(FluentPx(6), g_fluent.paper);
+    drawThumb(FluentPx(pressed ? 4 : 3), g_fluent.accent);
 
-    SetBkMode(bufferDc, TRANSPARENT);
-    HFONT valueFont = CreateFontW(volumePercent >= 100 ? 12 : 14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    HFONT oldFont = valueFont ? (HFONT)SelectObject(bufferDc, valueFont) : nullptr;
-    SetTextColor(bufferDc, RGB(12, 25, 42));
-    DrawTextW(bufferDc, volumeText, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    if (oldFont) {
-        SelectObject(bufferDc, oldFont);
+    if (bitmap) {
+        BitBlt(target, 0, 0, width, height, buffer, 0, 0, SRCCOPY);
+        SelectObject(buffer, oldBitmap);
+        DeleteObject(bitmap);
     }
-    if (valueFont) {
-        DeleteObject(valueFont);
+    if (buffer) DeleteDC(buffer);
+}
+
+static LRESULT CALLBACK FluentTransportSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR)
+{
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_MOUSEMOVE && !GetPropW(hwnd, L"FluentHot")) {
+        SetPropW(hwnd, L"FluentHot", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(1)));
+        TRACKMOUSEEVENT tracking = { sizeof(tracking), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tracking);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    else if (msg == WM_MOUSELEAVE || msg == WM_SHOWWINDOW) {
+        if (RemovePropW(hwnd, L"FluentHot")) InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    else if (msg == WM_NCDESTROY) {
+        RemovePropW(hwnd, L"FluentHot");
+        RemoveWindowSubclass(hwnd, FluentTransportSubclassProc, subclassId);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+static bool DrawFluentTransportButton(const DRAWITEMSTRUCT* item)
+{
+    const bool primary = item->CtlID == IDC_BUTTON_PP;
+    const bool folderButton = item->CtlID == IDC_FOLDER_ADD || item->CtlID == IDC_FOLDER_BACK ||
+        item->CtlID == IDC_FOLDER_REFRESH || item->CtlID == IDC_PLAYLIST_ADD ||
+        item->CtlID == IDC_PLAYLIST_BACK || item->CtlID == IDC_PLAYLIST_REFRESH;
+    const bool recording = item->CtlID == IDC_BUTTON_REC && g_rec_semafor.load();
+    const wchar_t* glyph = nullptr;
+    switch (item->CtlID) {
+    case IDC_BUTTON_PP: glyph = IsCompactModePlaybackRunning() ? L"\uE769" : L"\uE768"; break;
+    case IDC_PLAYLIST_ADD:
+    case IDC_FOLDER_ADD: glyph = L"\uE710"; break;
+    case IDC_PLAYLIST_BACK:
+    case IDC_FOLDER_BACK: glyph = L"\uE72B"; break;
+    case IDC_PLAYLIST_REFRESH:
+    case IDC_FOLDER_REFRESH: glyph = L"\uE72C"; break;
+    case IDC_BUTTON_REV: glyph = L"\uE892"; break;
+    case IDC_BUTTON_FORV: glyph = L"\uE893"; break;
+    case IDC_BUTTON_PREVIOUS_STATION: glyph = L"\uE7A7"; break;
+    case IDC_BUTTON_EQ: glyph = L"\uE9E9"; break;
+    case IDC_ST_SETTING: glyph = L"\uE713"; break;
+    case IDC_BUTTON_REC: glyph = recording ? L"\uEA3B" : L"\uEA3F"; break;
+    default: return false;
     }
 
-    BitBlt(targetDc, rc.left, rc.top, width, height, bufferDc, 0, 0, SRCCOPY);
-    SelectObject(bufferDc, oldBitmap);
-    DeleteObject(bufferBitmap);
-    DeleteDC(bufferDc);
+    const RECT target = item->rcItem;
+    const int width = target.right - target.left;
+    const int height = target.bottom - target.top;
+    if (width <= 0 || height <= 0) return true;
+
+    const HDC buffer = CreateCompatibleDC(item->hDC);
+    const HBITMAP bitmap = buffer ? CreateCompatibleBitmap(item->hDC, width, height) : nullptr;
+    const HGDIOBJ previous = bitmap ? SelectObject(buffer, bitmap) : nullptr;
+    const bool buffered = previous && previous != HGDI_ERROR;
+    const HDC dc = buffered ? buffer : item->hDC;
+    const RECT rc = buffered ? RECT{ 0, 0, width, height } : target;
+    const bool pressed = (item->itemState & ODS_SELECTED) != 0;
+    const bool hot = GetPropW(item->hwndItem, L"FluentHot") != nullptr;
+    const auto highlight = GetFluentHighlight(hot, pressed);
+    FillFluentRect(dc, rc, g_fluent.paper);
+    if (folderButton) {
+        const COLORREF fill = pressed ? g_fluent.accent : hot ? g_fluent.selected : g_fluent.panel;
+        FillFluentShape(dc, rc, fill, FluentPx(6));
+    }
+    else if (primary || pressed || hot) {
+        const COLORREF fill = primary ? highlight.fill : g_fluent.selected;
+        FillFluentShape(dc, rc, fill, FluentLargePx(5));
+    }
+    const COLORREF text = folderButton && pressed ? g_fluent.onAccent : primary ? highlight.ink :
+        recording ? (g_fluent.paper == RGB(28,33,37) ? RGB(255,149,153) : RGB(174,37,44)) : g_fluent.ink;
+    DrawUiIcon(dc, rc, *glyph, folderButton ? FluentPx(18) : FluentLargePx(16), text);
+    if (kDrawFluentFocusRect && (item->itemState & ODS_FOCUS)) {
+        RECT focus = rc;
+        InflateRect(&focus, -FluentPx(3), -FluentPx(3));
+        DrawFocusRect(dc, &focus);
+    }
+    if (buffered) {
+        BitBlt(item->hDC, target.left, target.top, width, height, buffer, 0, 0, SRCCOPY);
+        SelectObject(buffer, previous);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (buffer) DeleteDC(buffer);
+    return true;
+}
+
+enum class FluentListRowState { Normal, Selected, Accented };
+
+static RECT DrawFluentListRow(HDC dc, HWND list, const RECT& row, FluentListRowState state, bool focused,
+    bool striped = false)
+{
+    FillFluentRect(dc, row, striped ? g_fluent.panel : g_fluent.paper);
+
+    RECT highlight = row;
+    InflateRect(&highlight, -FluentPx(3), -FluentPx(2));
+    highlight.right -= FluentPx(3);
+    if (state != FluentListRowState::Normal) {
+        const COLORREF fill = state == FluentListRowState::Selected ? g_fluent.panel : g_fluent.selected;
+        FillFluentShape(dc, highlight, fill, FluentPx(4));
+    }
+    if (focused && GetFocus() == list && !(SendMessageW(list, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        const int y = (row.top + row.bottom - FluentPx(16)) / 2;
+        FillFluentRect(dc, { highlight.left, y, highlight.left + FluentPx(2), y + FluentPx(16) }, g_fluent.accent);
+    }
+
+    return { row.left + FluentPx(23), row.top, highlight.right - FluentPx(8), row.bottom };
+}
+
+static auto& StationThumbnailCache(StationThumbnailKind kind)
+{
+    switch (kind) {
+    case StationThumbnailKind::ConfiguredLogo: return g_stationLogos;
+    case StationThumbnailKind::SearchedLogo: return g_stationSearchedLogos;
+    default: return g_stationTrackCovers;
+    }
+}
+
+static void RequestStationThumbnails(HWND list)
+{
+    const auto& playlist = ViewedStations();
+    std::vector<StationThumbnailRequest> requests;
+    if (list && IsWindowVisible(list) && !IsIconic(g_hMainWnd)) {
+        const int count = (std::min)(ListView_GetItemCount(list), static_cast<int>(playlist.size()));
+        const int top = (std::max)(0, ListView_GetTopIndex(list));
+        const int page = (std::max)(1, ListView_GetCountPerPage(list));
+        const int end = (std::min)(count, top + 2 * page + 1); // Includes a partially visible row.
+        const ULONGLONG now = GetTickCount64();
+        auto request = [&](const std::wstring& source, StationThumbnailKind kind) {
+            if (source.empty()) return;
+            const auto& cache = StationThumbnailCache(kind);
+            const auto found = cache.find(source);
+            if (found != cache.end() && (!found->second.pixels.empty() ||
+                !found->second.retryAfter || now < found->second.retryAfter)) return;
+            const StationThumbnailRequest job{ source, kind };
+            if (std::find(requests.begin(), requests.end(), job) == requests.end()) requests.push_back(job);
+        };
+        for (int i = top; i < end; ++i) {
+            const auto& station = playlist[i];
+            const auto logo = g_stationLogos.find(station.logo);
+            if (logo != g_stationLogos.end() && !logo->second.pixels.empty()) continue;
+            request(station.logo, StationThumbnailKind::ConfiguredLogo);
+            request(station.url, StationThumbnailKind::TrackCover);
+            request(station.url, StationThumbnailKind::SearchedLogo);
+        }
+    }
+    if (requests != g_visibleThumbnailRequests) {
+        SetStationThumbnailRequests(requests);
+        g_visibleThumbnailRequests = std::move(requests);
+    }
+}
+
+static const std::vector<uint32_t>* StationThumbnailPixels(const std::wstring& source, StationThumbnailKind kind)
+{
+    const auto& cache = StationThumbnailCache(kind);
+    const auto found = cache.find(source);
+    return found == cache.end() || found->second.pixels.empty() ? nullptr : &found->second.pixels;
+}
+
+static void DrawStationThumbnail(HDC dc, const RECT& bounds, const PlaylistItem& station)
+{
+    FillFluentShape(dc, bounds, g_fluent.panel, FluentPx(4));
+    if (g_fluentGdiToken) {
+        const auto* pixels = StationThumbnailPixels(station.logo, StationThumbnailKind::ConfiguredLogo);
+        if (!pixels && !station.url.empty()) {
+            const auto* searchedLogo = StationThumbnailPixels(station.url, StationThumbnailKind::SearchedLogo);
+            const auto generation = g_playbackGeneration.load();
+            const bool awaitingTrack = g_stationArtworkGeneration == generation &&
+                g_trackMetadataGeneration != generation &&
+                SameLocalPath(g_activeRadio.playlistPath, g_openStationPlaylist) && station.url == g_activeRadio.url;
+            if (awaitingTrack) pixels = searchedLogo;
+            if (!pixels) pixels = StationThumbnailPixels(station.url, StationThumbnailKind::TrackCover);
+            if (!pixels) pixels = searchedLogo;
+        }
+        constexpr int size = kStationThumbnailSize;
+        if (pixels && pixels->size() == size * size) {
+            Gdiplus::Bitmap image(size, size, size * sizeof(uint32_t), PixelFormat32bppARGB,
+                reinterpret_cast<BYTE*>(const_cast<uint32_t*>(pixels->data())));
+            Gdiplus::Graphics graphics(dc);
+            graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            Gdiplus::ImageAttributes attributes;
+            attributes.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+            const Gdiplus::Rect destination(bounds.left, bounds.top,
+                bounds.right - bounds.left, bounds.bottom - bounds.top);
+            if (graphics.DrawImage(&image, destination, 0, 0, size, size, Gdiplus::UnitPixel, &attributes) == Gdiplus::Ok) {
+                return;
+            }
+        }
+    }
+    DrawUiIcon(dc, bounds, kTrackThumbnailPlaceholderGlyph[0], FluentLargePx(16), g_fluent.subtle);
+}
+
+static void DrawFluentStationRow(HDC dc, const RECT& row, const PlaylistItem& station)
+{
+    const int size = (std::min)(FluentPx(kFluentStationThumbnail),
+        (std::max)(1, static_cast<int>(row.bottom - row.top) - FluentPx(4)));
+    const int left = row.left + FluentPx(9);
+    const int middle = (row.top + row.bottom) / 2;
+    const int top = middle - size / 2;
+    DrawStationThumbnail(dc, { left, top, left + size, top + size }, station);
+
+    const wchar_t* name = station.name.empty() || station.name == station.url ?
+        Tr("main.unnamed_station", L"Станция без названия") : station.name.c_str();
+    const int textLeft = left + size + FluentPx(8);
+    const int textRight = row.right - FluentPx(12);
+    const auto& track = station.lastTrack;
+    if (track.title.empty() && track.artist.empty()) {
+        DrawFluentText(dc, { textLeft, row.top, textRight, row.bottom }, name,
+            g_hFluentListHeadingFont, g_fluent.ink);
+        return;
+    }
+
+    const int lineHeight = FluentPx(17);
+    const int textTop = middle - (3 * lineHeight) / 2;
+    DrawFluentText(dc, { textLeft, textTop, textRight, textTop + lineHeight },
+        track.title.c_str(), g_hFluentListHeadingFont, g_fluent.ink);
+    DrawFluentText(dc, { textLeft, textTop + lineHeight, textRight, textTop + 2 * lineHeight },
+        track.artist.c_str(), hListboxFont, g_fluent.ink);
+    DrawFluentText(dc, { textLeft, textTop + 2 * lineHeight, textRight, textTop + 3 * lineHeight },
+        name, g_hFluentStationNameFont, g_fluent.subtle);
+}
+
+static void PaintFluentStationList(HWND list, HDC dc, const RECT& client, const RECT& damage)
+{
+    FillFluentRect(dc, damage, g_fluent.paper);
+    const auto* entry = FindRadioPlaylist(g_openStationPlaylist);
+    const auto& playlist = ViewedStations();
+    if (playlist.empty()) {
+        const wchar_t* text = entry && entry->loading ? Tr("folders.loading", L"Загрузка...") :
+            entry && entry->unavailable ? Tr("playlists.unavailable", L"Плейлист недоступен") :
+            Tr("playlists.no_stations", L"В плейлисте нет радиостанций");
+        DrawFluentText(dc, client, text, hListboxFont, g_fluent.subtle, DT_CENTER);
+        return;
+    }
+    const int playingRow = g_localMode ? -1 : ViewedPlayingRow();
+    const int count = (std::min)(ListView_GetItemCount(list), static_cast<int>(playlist.size()));
+    for (int i = (std::max)(0, ListView_GetTopIndex(list)); i < count; ++i) {
+        RECT row = {};
+        if (!ListView_GetItemRect(list, i, &row, LVIR_BOUNDS) || row.top >= damage.bottom) break;
+        if (row.bottom <= damage.top) continue;
+        row.left = client.left;
+        row.right = client.right;
+        const UINT state = ListView_GetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED);
+        const auto rowState = i == playingRow ? FluentListRowState::Accented :
+            (state & LVIS_SELECTED) ? FluentListRowState::Selected : FluentListRowState::Normal;
+        DrawFluentListRow(dc, list, row, rowState, (state & LVIS_FOCUSED) != 0, (i & 1) != 0);
+        DrawFluentStationRow(dc, row, playlist[i]);
+    }
+}
+
+static void PaintFluentPlaylistCatalog(HWND list, HDC dc, const RECT& client, const RECT& damage)
+{
+    FillFluentRect(dc, damage, g_fluent.paper);
+    if (g_stationPlaylistPaths.empty()) {
+        DrawFluentText(dc, client, Tr("playlists.empty", L"Нет добавленных плейлистов"),
+            hListboxFont, g_fluent.subtle, DT_CENTER);
+        return;
+    }
+    const int count = (std::min)(ListView_GetItemCount(list), static_cast<int>(g_stationPlaylistPaths.size()));
+    for (int i = (std::max)(0, ListView_GetTopIndex(list)); i < count; ++i) {
+        RECT row{};
+        if (!ListView_GetItemRect(list, i, &row, LVIR_BOUNDS) || row.top >= damage.bottom) break;
+        if (row.bottom <= damage.top) continue;
+        row.left = client.left;
+        row.right = client.right;
+        const UINT state = ListView_GetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED);
+        DrawFluentListRow(dc, list, row, (state & LVIS_SELECTED) ? FluentListRowState::Selected :
+            FluentListRowState::Normal, (state & LVIS_FOCUSED) != 0, (i & 1) != 0);
+        const auto& path = g_stationPlaylistPaths[i];
+        const auto name = std::filesystem::path(path).filename().wstring();
+        const int size = FluentPx(kFluentStationThumbnail);
+        const int middle = (row.top + row.bottom) / 2;
+        const int left = row.left + FluentPx(9);
+        const RECT art = { left, middle - size / 2, left + size, middle - size / 2 + size };
+        FillFluentShape(dc, art, g_fluent.panel, FluentPx(kFluentMediaCornerRadius));
+        DrawUiIcon(dc, art, L'\uE8FD', FluentLargePx(16), g_fluent.accent);
+        const int line = FluentPx(17);
+        DrawFluentText(dc, { art.right + FluentPx(8), middle - line, row.right - FluentPx(12), middle },
+            name.c_str(), g_hFluentListHeadingFont, g_fluent.ink);
+        const auto* entry = FindRadioPlaylist(path);
+        const wchar_t* detail = entry && entry->unavailable ? Tr("playlists.unavailable", L"Плейлист недоступен") :
+            path.c_str();
+        DrawFluentText(dc, { art.right + FluentPx(8), middle, row.right - FluentPx(12), middle + line },
+            detail, g_hFluentStationNameFont, g_fluent.subtle);
+    }
+}
+
+static void PaintFluentHistory(HWND list, HDC dc, const RECT& client, const RECT& damage)
+{
+    FillFluentRect(dc, damage, g_fluent.paper);
+    const int count = (std::min)(ListBox_GetCount(list), static_cast<int>(g_fluentHistory.size()));
+    const int selected = ListBox_GetCurSel(list);
+    const int focused = GetFocus() == list && !(SendMessageW(list, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)
+        ? ListBox_GetCaretIndex(list) : LB_ERR;
+
+    for (int i = (std::max)(0, ListBox_GetTopIndex(list)); i < count; ++i) {
+        RECT row = {};
+        if (ListBox_GetItemRect(list, i, &row) == LB_ERR || row.top >= damage.bottom) break;
+        if (row.bottom <= damage.top) continue;
+        row.left = client.left;
+        row.right = client.right;
+        const auto state = i == selected ? FluentListRowState::Accented :
+            i == focused ? FluentListRowState::Selected : FluentListRowState::Normal;
+        RECT text = DrawFluentListRow(dc, list, row, state, false);
+        const auto& entry = g_fluentHistory[i];
+        RECT time = text;
+        time.left = row.left + FluentPx(8);
+        time.right = (std::min)(text.right, time.left + FluentLargePx(36));
+        DrawFluentText(dc, time, entry.time, g_hFluentHistoryTimeFont, g_fluent.subtle);
+        text.left = time.right + FluentPx(8);
+        DrawFluentText(dc, text, entry.title.c_str(), hListboxFont, g_fluent.ink);
+    }
+}
+
+static void InvalidateLocalTrackRow(HWND hDlg, const std::wstring* path)
+{
+    if (!path) return;
+    const auto row = g_localRowByPath.find(*path);
+    if (row != g_localRowByPath.end()) {
+        InvalidateStationRow(GetDlgItem(hDlg, IDC_FOLDER_LIST), static_cast<int>(row->second));
+    }
+}
+
+static void StartQueuedLocalTrack(HWND hDlg, bool afterEof)
+{
+    const auto* path = g_localQueue.Current();
+    if (!path || g_localQueue.removed) return;
+    const bool fromRadio = !g_localMode;
+    if (fromRadio) {
+        StopRecording();
+        EnableWindow(GetDlgItem(hDlg, IDC_BUTTON_REC), FALSE);
+    }
+    g_localMode = g_localInProgress = g_localAutoAdvance = true;
+    g_localAdvanceOnError = afterEof;
+    g_localElapsedSeconds = 0;
+    g_localTrackInfoReady = false;
+    g_localNowPlaying = {};
+    g_localNowPlaying.title = std::filesystem::path(*path).stem().wstring();
+    g_nowPlayingStatus = TrString("folders.opening", L"Открытие файла...");
+    g_nowPlayingTitle.clear();
+    g_limiterRiderStatus.clear();
+    g_lufsNormalizerStatus.clear();
+    g_displayedStationArtworkUrl.clear();
+    InvalidateStationRow(GetDlgItem(hDlg, IDC_LIST_URL), ViewedPlayingRow());
+    InvalidateLocalTrackRow(hDlg, path);
+    if (fromRadio) SetupMainDialogTooltips(hDlg);
+    UpdateLocalPlaybackEffects();
+    g_localGeneration = QueuePlaybackRequest({ PlaybackRequestKind::Local, 0, {}, *path });
+    UpdatePlayPauseButtonIcon(hDlg);
+    InvalidateNowPlayingBar(hDlg);
+}
+
+static void StartLocalRow(HWND hDlg, int row)
+{
+    if (g_openLocalFolder.empty() || row < 0 || static_cast<size_t>(row) >= g_localRows.size() ||
+        g_localRows[row].isFolder) return;
+    InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
+    g_localQueue = {};
+    g_localQueue.rootFolder = g_localFolderSelection;
+    for (size_t i = 0; i < g_localRows.size(); ++i) {
+        const auto& entry = g_localRows[i];
+        if (entry.isFolder) continue;
+        if (i == static_cast<size_t>(row)) g_localQueue.index = static_cast<int>(g_localQueue.files.size());
+        g_localQueue.files.push_back(entry.path);
+    }
+    StartQueuedLocalTrack(hDlg, false);
+}
+
+static void StepLocalTrack(HWND hDlg, int direction, bool afterEof = false)
+{
+    if (!g_localQueue.CanStep(direction)) return;
+    InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
+    g_localQueue.index += direction;
+    StartQueuedLocalTrack(hDlg, afterEof);
+    const auto row = g_localRowByPath.find(*g_localQueue.Current());
+    const HWND list = GetDlgItem(hDlg, IDC_FOLDER_LIST);
+    if (row != g_localRowByPath.end() && IsWindowVisible(list)) {
+        ListView_EnsureVisible(list, static_cast<int>(row->second), FALSE);
+    }
+}
+
+static void SelectLocalBrowseRow(HWND list, int row)
+{
+    ListView_SetItemState(list, row, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+    ListView_SetSelectionMark(list, row);
+    ListView_EnsureVisible(list, row, FALSE);
+}
+
+static const std::wstring* FindLocalFolderRoot(const std::wstring& folder)
+{
+    for (std::filesystem::path path(folder); !path.empty();) {
+        const auto root = std::find_if(g_localFolders.begin(), g_localFolders.end(),
+            [&](const auto& added) { return SameLocalPath(added, path.native()); });
+        if (root != g_localFolders.end()) return &*root;
+        const auto parent = path.parent_path();
+        if (parent == path) break;
+        path = parent;
+    }
+    return nullptr;
+}
+
+static void SetLocalFolderView(HWND hDlg, std::wstring folder, std::wstring subfolderToSelect = {},
+    bool restoring = false)
+{
+    g_localFolderRestore = restoring ? LocalFolderRestore::Loading : LocalFolderRestore::Done;
+    g_openLocalFolder = std::move(folder);
+    g_localSubfolderToSelect = std::move(subfolderToSelect);
+    g_localRows.clear();
+    g_localRowByPath.clear();
+    g_localThumbnailOrder.clear();
+    g_localProbeTop = -1;
+    g_localFolderLoading = !g_openLocalFolder.empty();
+    RequestLocalFolderScan(hDlg, ++g_localFolderRevision, g_openLocalFolder,
+        restoring ? g_localFolderSelection : std::wstring{});
+    const HWND list = GetDlgItem(hDlg, IDC_FOLDER_LIST);
+    ListView_SetItemState(list, -1, 0, LVIS_FOCUSED | LVIS_SELECTED);
+    ListView_SetSelectionMark(list, -1);
+    ListView_SetItemCount(list, g_localFolderLoading ? 0 : static_cast<int>(g_localFolders.size()));
+    if (!g_localFolderLoading) {
+        for (size_t i = 0; i < g_localFolders.size(); ++i) {
+            if (SameLocalPath(g_localFolders[i], g_localFolderSelection)) {
+                SelectLocalBrowseRow(list, static_cast<int>(i));
+                break;
+            }
+        }
+    }
+    ShowSelectedMainList(hDlg);
+    InvalidateRect(list, nullptr, FALSE);
+}
+
+static void ActivateLocalRow(HWND hDlg, int row)
+{
+    if (row < 0) return;
+    if (!g_openLocalFolder.empty()) {
+        if (static_cast<size_t>(row) >= g_localRows.size()) return;
+        const auto& entry = g_localRows[row];
+        if (entry.isFolder) SetLocalFolderView(hDlg, entry.path);
+        else StartLocalRow(hDlg, row);
+    }
+    else if (static_cast<size_t>(row) < g_localFolders.size()) {
+        g_localFolderSelection = g_localFolders[row];
+        SetLocalFolderView(hDlg, g_localFolderSelection);
+    }
+}
+
+static void ChooseLocalFolder(HWND hDlg)
+{
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(com)) return;
+    std::wstring folder;
+    {
+        IFileOpenDialog* dialog = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                IID_PPV_ARGS(&dialog)))) {
+            DWORD options = 0;
+            if (SUCCEEDED(dialog->GetOptions(&options)) &&
+                SUCCEEDED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST))) {
+                dialog->SetTitle(Tr("folders.add", L"Добавить папку"));
+                if (SUCCEEDED(dialog->Show(hDlg))) {
+                    IShellItem* item = nullptr;
+                    if (SUCCEEDED(dialog->GetResult(&item))) {
+                        PWSTR path = nullptr;
+                        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                            folder = std::filesystem::path(path).lexically_normal().make_preferred().wstring();
+                            CoTaskMemFree(path);
+                        }
+                        item->Release();
+                    }
+                }
+            }
+            dialog->Release();
+        }
+    }
+    CoUninitialize();
+    if (folder.empty() || folder.size() > kLocalMaxPathChars) return;
+    const auto existing = std::find_if(g_localFolders.begin(), g_localFolders.end(),
+        [&](const auto& path) { return SameLocalPath(path, folder); });
+    if (existing == g_localFolders.end()) {
+        if (g_localFolders.size() >= kLocalMaxFolders) {
+            MessageBoxW(hDlg, Tr("folders.limit", L"Список папок заполнен."), MAIN_WINDOW_TITLE, MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        g_localFolders.push_back(folder);
+        SaveAppSettings();
+    }
+    g_localFolderSelection = std::move(folder);
+    SetLocalFolderView(hDlg, {});
+    SetFocus(GetDlgItem(hDlg, IDC_FOLDER_LIST));
+}
+
+static void StoreLocalTrackRowInfo(HWND list, size_t row, LocalTrackInfo info)
+{
+    auto& entry = g_localRows[row];
+    if (!info.thumbnail.empty() && entry.info.thumbnail.empty()) {
+        constexpr size_t kMaxLocalThumbnails = 256;
+        if (g_localThumbnailOrder.size() == kMaxLocalThumbnails) {
+            auto& oldest = g_localRows[g_localThumbnailOrder.front()];
+            std::vector<uint32_t>{}.swap(oldest.info.thumbnail);
+            oldest.probed = false;
+            g_localThumbnailOrder.pop_front();
+        }
+        g_localThumbnailOrder.push_back(row);
+    }
+    entry.info = std::move(info);
+    entry.probed = true;
+    InvalidateStationRow(list, static_cast<int>(row));
+}
+
+struct LocalCoverDialogState {
+    std::wstring path;
+    UINT_PTR token = 0;
+    std::vector<std::shared_ptr<const LocalCoverPreview>> previews;
+    size_t selected = 0;
+    LocalArtworkCandidates candidates;
+    std::unique_ptr<Gdiplus::Bitmap> image;
+    HFONT titleFont = nullptr, fileFont = nullptr, buttonFont = nullptr;
+    std::wstring previousLabel, nextLabel;
+    std::wstring savedBackupPath;
+    bool highContrast = false;
+    bool canEmbed = false;
+    bool loading = false;
+    bool saving = false;
+
+    std::shared_ptr<const LocalCoverPreview> Current() const {
+        return previews.empty() ? nullptr : previews[selected];
+    }
+};
+
+static void ApplyLocalCoverChrome(HWND dialog, LocalCoverDialogState& state)
+{
+    HIGHCONTRASTW contrast{ sizeof(contrast) };
+    state.highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    const BOOL dark = !state.highContrast && GetRValue(g_fluent.paper) < 128;
+    const COLORREF caption = state.highContrast ? 0xFFFFFFFF : g_fluent.paper;
+    const COLORREF text = state.highContrast ? 0xFFFFFFFF : g_fluent.ink;
+    DwmSetWindowAttribute(dialog, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    DwmSetWindowAttribute(dialog, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
+    DwmSetWindowAttribute(dialog, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof(text));
+    DwmSetWindowAttribute(dialog, kDwmWindowCornerPreferenceAttribute, &kDwmCornerRound, sizeof(kDwmCornerRound));
+}
+
+static void UpdateLocalCoverActions(HWND dialog, const LocalCoverDialogState& state)
+{
+    const bool available = state.canEmbed && !state.loading && !state.saving;
+    EnableWindow(GetDlgItem(dialog, IDOK), available);
+    EnableWindow(GetDlgItem(dialog, IDC_LOCAL_COVER_PREV), available && state.selected > 0);
+    EnableWindow(GetDlgItem(dialog, IDC_LOCAL_COVER_NEXT),
+        available && (state.selected + 1 < state.previews.size() || state.candidates.HasMore()));
+    EnableWindow(GetDlgItem(dialog, IDCANCEL), !state.saving);
+}
+
+static void ShowLocalCoverVariant(HWND dialog, LocalCoverDialogState& state)
+{
+    const auto preview = state.Current();
+    if (!preview) return;
+    state.image.reset();
+    IStream* stream = SHCreateMemStream(preview->image.jpeg.data(), static_cast<UINT>(preview->image.jpeg.size()));
+    if (stream) {
+        {
+            Gdiplus::Bitmap decoded(stream);
+            if (decoded.GetLastStatus() == Gdiplus::Ok) {
+                state.image.reset(decoded.Clone(0, 0, static_cast<int>(decoded.GetWidth()),
+                    static_cast<int>(decoded.GetHeight()), PixelFormat32bppPARGB));
+            }
+        }
+        stream->Release();
+    }
+    const auto index = TrString("local_cover.variant", L"Вариант") + L" " + std::to_wstring(state.selected + 1);
+    SetDlgItemTextW(dialog, IDC_LOCAL_COVER_VARIANT, index.c_str());
+    InvalidateRect(GetDlgItem(dialog, IDC_LOCAL_COVER_IMAGE), nullptr, FALSE);
+}
+
+static bool DrawLocalCoverControl(HWND dialog, HDC targetDC, const RECT& target, UINT id,
+    const LocalCoverDialogState& state, HWND button = nullptr, UINT buttonState = 0)
+{
+    const bool artwork = id == IDC_LOCAL_COVER_IMAGE;
+    const bool status = id == IDC_LOCAL_COVER_STATUS;
+    const bool nav = id == IDC_LOCAL_COVER_PREV || id == IDC_LOCAL_COVER_NEXT;
+    const bool primary = id == IDOK;
+    if (!artwork && !status && !nav && !primary && id != IDCANCEL) return false;
+    const int width = target.right - target.left, height = target.bottom - target.top;
+    if (width < 4 || height < 4) return true;
+    const auto argb = [](COLORREF color) {
+        return Gdiplus::Color(255, GetRValue(color), GetGValue(color), GetBValue(color));
+    };
+    const HDC buffer = CreateCompatibleDC(targetDC);
+    const HBITMAP bitmap = buffer ? CreateCompatibleBitmap(targetDC, width, height) : nullptr;
+    const HGDIOBJ old = bitmap ? SelectObject(buffer, bitmap) : nullptr;
+    const bool buffered = old && old != HGDI_ERROR;
+    const HDC dc = buffered ? buffer : targetDC;
+    const RECT rc = buffered ? RECT{ 0, 0, width, height } : target;
+    const float dpiScale = static_cast<float>(GetDpiForWindow(dialog)) / 96.0f;
+    const bool disabled = button && ((buttonState & CDIS_DISABLED) || !IsWindowEnabled(button));
+    const bool pressed = button && !disabled && (buttonState & CDIS_SELECTED);
+    const bool hot = button && !disabled && ((buttonState & CDIS_HOT) || GetPropW(button, L"FluentHot"));
+    const bool focused = button && !disabled && GetFocus() == button &&
+        !(SendMessageW(button, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+    const bool accent = primary && !disabled;
+    const bool solidAccent = accent && g_fluent.highContrast;
+    const auto highlight = GetFluentHighlight(hot, pressed);
+    COLORREF fill = artwork || nav ? g_fluent.panel : g_fluent.paper;
+    if (artwork && !state.highContrast) {
+        fill = MixFluentColors(g_fluent.panel, g_fluent.paper, 55);
+    }
+    else if (accent) {
+        fill = highlight.fill;
+    }
+    else if (pressed || hot) {
+        fill = g_fluent.selected;
+    }
+    FillFluentRect(dc, rc, artwork || nav ? g_fluent.paper : g_fluent.panel);
+    if (status) {
+        const HWND control = GetDlgItem(dialog, IDC_LOCAL_COVER_STATUS);
+        wchar_t label[256]{};
+        if (GetWindowTextW(control, label, ARRAYSIZE(label)) > 0) {
+            const auto font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
+            const auto previousFont = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+            const auto previousColor = SetTextColor(dc, g_fluent.ink);
+            const int previousMode = SetBkMode(dc, TRANSPARENT);
+            constexpr UINT flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+            RECT measure{ 0, 0, width, 0 };
+            DrawTextW(dc, label, -1, &measure, flags | DT_CALCRECT);
+            RECT text = rc;
+            text.top += (std::max)(0L, (height - measure.bottom) / 2);
+            DrawTextW(dc, label, -1, &text, flags);
+            SetBkMode(dc, previousMode);
+            SetTextColor(dc, previousColor);
+            SelectObject(dc, previousFont);
+        }
+    }
+    else {
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        Gdiplus::GraphicsPath outline;
+        AddFluentRoundedRect(outline, { rc.left + 0.5f, rc.top + 0.5f, width - 1.0f, height - 1.0f },
+            (artwork ? 8.0f : 6.0f) * dpiScale);
+        Gdiplus::SolidBrush background(argb(fill));
+        graphics.FillPath(&background, &outline);
+        if (!solidAccent) {
+            const COLORREF edge = artwork && !state.highContrast ? MixFluentColors(g_fluent.line, g_fluent.paper, 65) :
+                pressed && !accent ? g_fluent.accent : g_fluent.line;
+            Gdiplus::Pen border(argb(edge));
+            graphics.DrawPath(&border, &outline);
+        }
+        if (focused) {
+            const float inset = 3.0f * dpiScale;
+            if (width > 2 * inset && height > 2 * inset) {
+                Gdiplus::GraphicsPath focus;
+                AddFluentRoundedRect(focus, { rc.left + inset, rc.top + inset, width - 2 * inset, height - 2 * inset },
+                    inset);
+                Gdiplus::Pen ring(argb(solidAccent ? g_fluent.onAccent : g_fluent.accent), dpiScale);
+                graphics.DrawPath(&ring, &focus);
+            }
+        }
+        if (artwork && state.image && state.image->GetLastStatus() == Gdiplus::Ok) {
+            const auto imgW = static_cast<float>(state.image->GetWidth());
+            const auto imgH = static_cast<float>(state.image->GetHeight());
+            const float padding = 10.0f * dpiScale;
+            if (imgW && imgH && width > 2 * padding && height > 2 * padding) {
+                const float scale = (std::min)({ 1.0f, (width - 2 * padding) / imgW, (height - 2 * padding) / imgH });
+                const float drawW = imgW * scale, drawH = imgH * scale;
+                graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                graphics.DrawImage(state.image.get(), rc.left + (width - drawW) / 2,
+                    rc.top + (height - drawH) / 2, drawW, drawH);
+            }
+        }
+    }
+    if (nav) {
+        const COLORREF glyphColor = !disabled ? g_fluent.ink :
+            state.highContrast ? GetSysColor(COLOR_GRAYTEXT) : MixFluentColors(g_fluent.subtle, fill, 52);
+        DrawUiIcon(dc, rc, id == IDC_LOCAL_COVER_PREV ? L'\uE76B' : L'\uE76C',
+            MulDiv(16, GetDpiForWindow(dialog), 96), glyphColor);
+    }
+    else if (artwork && !state.image) {
+        DrawUiIcon(dc, rc, L'\uEB9F', FluentLargePx(16), g_fluent.subtle);
+    }
+    else if (button) {
+        wchar_t label[128]{};
+        GetWindowTextW(button, label, ARRAYSIZE(label));
+        RECT text = rc;
+        InflateRect(&text, -MulDiv(8, GetDpiForWindow(dialog), 96), 0);
+        const HFONT font = primary && state.buttonFont ? state.buttonFont :
+            reinterpret_cast<HFONT>(SendMessageW(button, WM_GETFONT, 0, 0));
+        DrawFluentText(dc, text, label, font, accent ? highlight.ink :
+            disabled ? g_fluent.subtle : g_fluent.ink, DT_CENTER);
+    }
+    if (buffered) {
+        BitBlt(targetDC, target.left, target.top, width, height, buffer, 0, 0, SRCCOPY);
+        SelectObject(buffer, old);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (buffer) DeleteDC(buffer);
+    return true;
+}
+
+static INT_PTR CALLBACK LocalCoverDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_INITDIALOG) {
+        auto* state = reinterpret_cast<LocalCoverDialogState*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        SetWindowTextW(dialog, Tr("local_cover.title", L"Добавить обложку"));
+        ApplyLocalCoverChrome(dialog, *state);
+        SetDlgItemTextW(dialog, IDOK, Tr("local_cover.embed", L"Встроить в файл"));
+        SetDlgItemTextW(dialog, IDCANCEL, Tr("local_cover.cancel", L"Отмена"));
+        const auto fileName = std::filesystem::path(state->path).filename().wstring();
+        SetDlgItemTextW(dialog, IDC_LOCAL_COVER_FILE, fileName.c_str());
+        SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, Tr("local_cover.search", L"Поиск обложки…"));
+        const int dpi = GetDpiForWindow(dialog);
+        state->titleFont = CreateFluentFont(MulDiv(14, dpi, 72), FW_SEMIBOLD);
+        state->fileFont = CreateFluentFont(MulDiv(9, dpi, 72));
+        state->buttonFont = CreateFluentFont(MulDiv(10, dpi, 72), FW_SEMIBOLD);
+        if (state->titleFont) SendDlgItemMessageW(dialog, IDC_LOCAL_COVER_TRACK, WM_SETFONT,
+            reinterpret_cast<WPARAM>(state->titleFont), TRUE);
+        if (state->fileFont) SendDlgItemMessageW(dialog, IDC_LOCAL_COVER_FILE, WM_SETFONT,
+            reinterpret_cast<WPARAM>(state->fileFont), TRUE);
+        state->previousLabel = TrString("local_cover.previous", L"Предыдущая обложка");
+        state->nextLabel = TrString("local_cover.next", L"Следующая обложка");
+        const HWND tooltip = CreateTooltipWindow(dialog);
+        const HWND previous = GetDlgItem(dialog, IDC_LOCAL_COVER_PREV);
+        const HWND next = GetDlgItem(dialog, IDC_LOCAL_COVER_NEXT);
+        SetWindowTextW(previous, state->previousLabel.c_str());
+        SetWindowTextW(next, state->nextLabel.c_str());
+        for (const HWND button : { previous, next, GetDlgItem(dialog, IDOK), GetDlgItem(dialog, IDCANCEL) }) {
+            SetWindowSubclass(button, FluentTransportSubclassProc, 0, 0);
+        }
+        AddTooltip(tooltip, dialog, previous, state->previousLabel.c_str());
+        AddTooltip(tooltip, dialog, next, state->nextLabel.c_str());
+        AddTooltip(tooltip, dialog, GetDlgItem(dialog, IDC_LOCAL_COVER_FILE), state->path.c_str());
+        state->token = RequestLocalCover(dialog, { LocalCoverOperation::Find, state->path });
+        state->loading = state->token != 0;
+        UpdateLocalCoverActions(dialog, *state);
+        if (!state->token) {
+            SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, Tr("local_cover.failed", L"Не удалось обработать файл."));
+        }
+        return TRUE;
+    }
+
+    auto* state = reinterpret_cast<LocalCoverDialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!state) return FALSE;
+    switch (message) {
+    case WM_THEMECHANGED:
+    case WM_SETTINGCHANGE:
+        ApplyLocalCoverChrome(dialog, *state);
+        RedrawWindow(dialog, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        return FALSE;
+    case WM_ERASEBKGND:
+    {
+        const HDC dc = reinterpret_cast<HDC>(wParam);
+        RECT body{}, status{};
+        GetClientRect(dialog, &body);
+        FillFluentRect(dc, body, g_fluent.paper);
+        if (GetWindowRect(GetDlgItem(dialog, IDC_LOCAL_COVER_STATUS), &status)) {
+            MapWindowPoints(HWND_DESKTOP, dialog, reinterpret_cast<POINT*>(&status), 2);
+            const LONG top = status.top - MulDiv(6, GetDpiForWindow(dialog), 96);
+            FillFluentRect(dc, { body.left, top, body.right, body.bottom }, g_fluent.panel);
+            FillFluentRect(dc, { body.left, top, body.right, top + 1 }, g_fluent.line);
+        }
+        return TRUE;
+    }
+    case WM_CTLCOLORSTATIC:
+    {
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
+        const HDC dc = reinterpret_cast<HDC>(wParam);
+        const bool status = id == IDC_LOCAL_COVER_STATUS;
+        SetBkColor(dc, status ? g_fluent.panel : g_fluent.paper);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, id == IDC_LOCAL_COVER_FILE || id == IDC_LOCAL_COVER_VARIANT ?
+            g_fluent.subtle : g_fluent.ink);
+        SetDCBrushColor(dc, status ? g_fluent.panel : g_fluent.paper);
+        return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+    }
+    case WM_DRAWITEM:
+    {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        return (item.CtlID == IDC_LOCAL_COVER_IMAGE || item.CtlID == IDC_LOCAL_COVER_STATUS) &&
+            DrawLocalCoverControl(dialog, item.hDC, item.rcItem, item.CtlID, *state);
+    }
+    case WM_NOTIFY:
+    {
+        const auto& header = *reinterpret_cast<const NMHDR*>(lParam);
+        if (header.code == NM_CUSTOMDRAW) {
+            const auto& draw = *reinterpret_cast<const NMCUSTOMDRAW*>(lParam);
+            if (draw.dwDrawStage == CDDS_PREPAINT &&
+                DrawLocalCoverControl(dialog, draw.hdc, draw.rc, static_cast<UINT>(header.idFrom),
+                    *state, header.hwndFrom, draw.uItemState)) {
+                SetWindowLongPtrW(dialog, DWLP_MSGRESULT, CDRF_SKIPDEFAULT);
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+    case WM_APP_LOCAL_COVER:
+    {
+        LocalCoverResult result;
+        if (wParam != state->token || !TakeLocalCoverResult(state->token, result)) return TRUE;
+        if (state->loading) state->candidates = std::move(result.candidates);
+        state->loading = false;
+        state->saving = false;
+        std::wstring status;
+        state->canEmbed = false;
+        switch (result.status) {
+        case LocalCoverStatus::Preview:
+        {
+            const auto& preview = *result.preview;
+            SetDlgItemTextW(dialog, IDC_LOCAL_COVER_TRACK, preview.title.c_str());
+            std::wstring byline = preview.artist;
+            if (!preview.album.empty()) byline += L" \u00B7 " + preview.album;
+            SetDlgItemTextW(dialog, IDC_LOCAL_COVER_ARTIST, byline.c_str());
+            state->selected = state->previews.size();
+            state->previews.push_back(std::move(result.preview));
+            state->canEmbed = true;
+            ShowLocalCoverVariant(dialog, *state);
+            break;
+        }
+        case LocalCoverStatus::Saved:
+        {
+            const auto found = g_localRowByPath.find(state->path);
+            if (const auto preview = state->Current(); found != g_localRowByPath.end() && preview) {
+                LocalTrackInfo info;
+                info.artist = preview->artist;
+                info.title = preview->title;
+                info.album = preview->album;
+                info.durationSeconds = g_localRows[found->second].info.durationSeconds;
+                info.thumbnail = std::move(result.thumbnail);
+                const HWND list = GetDlgItem(GetWindow(dialog, GW_OWNER), IDC_FOLDER_LIST);
+                if (!info.thumbnail.empty()) StoreLocalTrackRowInfo(list, found->second, std::move(info));
+                else {
+                    g_localRows[found->second].probed = false;
+                    g_localProbeTop = -1;
+                    InvalidateStationRow(list, static_cast<int>(found->second));
+                }
+            }
+            state->savedBackupPath = std::move(result.recoveryPath);
+            ShowWindow(dialog, SW_HIDE);
+            EndDialog(dialog, IDOK);
+            return TRUE;
+        }
+        case LocalCoverStatus::MissingTags:
+            status = TrString("local_cover.missing_tags", L"В файле должны быть теги названия и исполнителя.");
+            break;
+        case LocalCoverStatus::AlreadyPresent:
+            status = TrString("local_cover.exists", L"В файле уже есть обложка.");
+            break;
+        case LocalCoverStatus::NoImage:
+            state->canEmbed = !state->previews.empty();
+            status = state->canEmbed ? TrString("local_cover.no_more", L"Других доступных обложек нет.") :
+                TrString("local_cover.not_found", L"Не удалось найти обложку.");
+            break;
+        case LocalCoverStatus::Busy:
+            status = TrString("local_cover.busy", L"Файл занят. Освободите файл и повторите сохранение.");
+            state->canEmbed = !state->previews.empty();
+            break;
+        case LocalCoverStatus::Changed:
+            status = TrString("local_cover.changed", L"Файл изменился. Откройте поиск заново.");
+            break;
+        case LocalCoverStatus::Unsupported:
+            status = TrString("local_cover.unsupported", L"Этот файл нельзя безопасно изменить.");
+            break;
+        default:
+            status = TrString("local_cover.failed", L"Не удалось обработать файл.");
+            state->canEmbed = !state->previews.empty() && result.recoveryPath.empty();
+            break;
+        }
+        SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, status.c_str());
+        UpdateLocalCoverActions(dialog, *state);
+        if (!result.recoveryPath.empty()) {
+            const auto text = TrString("local_cover.backup", L"Копия исходного файла сохранена здесь:") +
+                L"\r\n" + result.recoveryPath;
+            MessageBoxW(dialog, text.c_str(), Tr("local_cover.title", L"Добавить обложку"), MB_OK | MB_ICONINFORMATION);
+        }
+        return TRUE;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDC_LOCAL_COVER_PREV && state->canEmbed && !state->loading && !state->saving &&
+            state->selected > 0) {
+            --state->selected;
+            ShowLocalCoverVariant(dialog, *state);
+            SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, L"");
+            UpdateLocalCoverActions(dialog, *state);
+            return TRUE;
+        }
+        if (LOWORD(wParam) == IDC_LOCAL_COVER_NEXT && state->canEmbed && !state->loading && !state->saving) {
+            if (state->selected + 1 < state->previews.size()) {
+                ++state->selected;
+                ShowLocalCoverVariant(dialog, *state);
+                SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, L"");
+            }
+            else if (state->candidates.HasMore()) {
+                const auto token = RequestLocalCover(dialog,
+                    { LocalCoverOperation::Next, {}, state->Current(), std::move(state->candidates) });
+                if (token) {
+                    state->token = token;
+                    state->loading = true;
+                    SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS,
+                        Tr("local_cover.search_next", L"Загрузка следующей обложки…"));
+                }
+            }
+            UpdateLocalCoverActions(dialog, *state);
+            return TRUE;
+        }
+        if (LOWORD(wParam) == IDOK) {
+            if (const auto preview = state->Current(); preview && state->canEmbed && !state->loading && !state->saving) {
+                const auto* playing = g_localMode && g_localInProgress ? g_localQueue.Current() : nullptr;
+                if (playing && SameLocalPath(*playing, state->path)) {
+                    SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS,
+                        Tr("local_cover.playing", L"Этот трек играет. Закройте окно и остановите воспроизведение."));
+                    return TRUE;
+                }
+                const auto token = RequestLocalCover(dialog, { LocalCoverOperation::Save, {}, preview });
+                if (token) {
+                    state->token = token;
+                    state->saving = true;
+                    UpdateLocalCoverActions(dialog, *state);
+                    SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, Tr("local_cover.saving", L"Встраивание обложки…"));
+                }
+            }
+            return TRUE;
+        }
+        if (LOWORD(wParam) == IDCANCEL) {
+            if (!state->saving) EndDialog(dialog, IDCANCEL);
+            return TRUE;
+        }
+        break;
+    case WM_CLOSE:
+        if (!state->saving) EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    case WM_DESTROY:
+        if (state->token) CancelLocalCover(state->token);
+        for (HFONT font : { state->titleFont, state->fileFont, state->buttonFont }) {
+            if (font) DeleteObject(font);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void ShowLocalFoldersMenu(HWND hDlg, HWND list, POINT point)
+{
+    int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+    if (point.x == -1 && point.y == -1) {
+        RECT rect{};
+        if (row < 0 || !ListView_GetItemRect(list, row, &rect, LVIR_BOUNDS)) GetClientRect(list, &rect);
+        point = { rect.left + FluentPx(8), rect.top + FluentPx(8) };
+        ClientToScreen(list, &point);
+    }
+    else {
+        LVHITTESTINFO hit{};
+        hit.pt = point;
+        ScreenToClient(list, &hit.pt);
+        row = ListView_HitTest(list, &hit);
+        if (row >= 0) {
+            ListView_SetItemState(list, row, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+            ListView_SetSelectionMark(list, row);
+        }
+    }
+    const bool insideFolder = !g_openLocalFolder.empty();
+    std::wstring trackPath;
+    if (insideFolder) {
+        if (row < 0 || static_cast<size_t>(row) >= g_localRows.size()) return;
+        const auto& entry = g_localRows[row];
+        if (entry.isFolder || !entry.info.thumbnail.empty() || !SupportsLocalCoverEditing(entry.path)) return;
+        trackPath = entry.path;
+    }
+    const HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    constexpr UINT kAddFolder = 1;
+    constexpr UINT kRemoveFolder = 2;
+    constexpr UINT kAddCover = 3;
+    const UINT addCommand = insideFolder ? kAddCover : kAddFolder;
+    AppendMenuW(menu, MF_STRING, addCommand, insideFolder ?
+        Tr("local_cover.menu", L"Добавить обложку…") : Tr("folders.add", L"Добавить папку"));
+    const HBITMAP addIcon = CreateMenuGlyphBitmap(hDlg, insideFolder ? L"\uEB9F" : L"\uE710");
+    SetMenuItemBitmapByCommand(menu, addCommand, addIcon);
+    HBITMAP removeIcon = nullptr;
+    if (!insideFolder && row >= 0 && static_cast<size_t>(row) < g_localFolders.size()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kRemoveFolder, Tr("folders.remove", L"Убрать из списка"));
+        removeIcon = CreateMenuGlyphBitmap(hDlg, L"\uE738");
+        SetMenuItemBitmapByCommand(menu, kRemoveFolder, removeIcon);
+    }
+    const UINT command = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        point.x, point.y, 0, hDlg, nullptr);
+    DestroyMenu(menu);
+    if (addIcon) DeleteObject(addIcon);
+    if (removeIcon) DeleteObject(removeIcon);
+    if (command == kAddCover) {
+        LocalCoverDialogState state{ std::move(trackPath) };
+        const INT_PTR result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_LOCAL_COVER),
+            hDlg, LocalCoverDialogProc, reinterpret_cast<LPARAM>(&state));
+        if (result == IDOK && ShouldEnsureForeground(hDlg)) {
+            SetForegroundWindow(hDlg);
+        }
+        if (result == IDOK && !state.savedBackupPath.empty()) {
+            const auto text = TrString("local_cover.backup", L"Копия исходного файла сохранена здесь:") +
+                L"\r\n" + state.savedBackupPath;
+            MessageBoxW(hDlg, text.c_str(), Tr("local_cover.title", L"Добавить обложку"), MB_OK | MB_ICONINFORMATION);
+        }
+    }
+    if (command == kAddFolder) ChooseLocalFolder(hDlg);
+    if (command == kRemoveFolder && row >= 0 && static_cast<size_t>(row) < g_localFolders.size()) {
+        const auto& folder = g_localFolders[row];
+        if (SameLocalPath(folder, g_localQueue.rootFolder)) {
+            g_localQueue.removed = true;
+            g_localAutoAdvance = false;
+        }
+        auto& unavailable = g_unavailableLocalFolders;
+        unavailable.erase(std::remove_if(unavailable.begin(), unavailable.end(),
+            [&](const auto& path) { return SameLocalPath(path, folder); }), unavailable.end());
+        g_localFolders.erase(g_localFolders.begin() + row);
+        if (!FindLocalFolderRoot(g_lastLocalFolder)) g_lastLocalFolder.clear();
+        g_localFolderSelection = g_localFolders.empty() ? std::wstring{} :
+            g_localFolders[(std::min)(static_cast<size_t>(row), g_localFolders.size() - 1)];
+        SaveAppSettings();
+        SetLocalFolderView(hDlg, {});
+    }
+}
+
+static void RequestVisibleLocalTracks(HWND list)
+{
+    if (g_localRows.empty()) return;
+    const int top = (std::max)(0, ListView_GetTopIndex(list));
+    if (top == g_localProbeTop) return;
+    g_localProbeTop = top;
+    const size_t end = (std::min)(g_localRows.size(),
+        static_cast<size_t>(top + (std::max)(1, ListView_GetCountPerPage(list)) + 1));
+    std::vector<std::wstring> files;
+    for (size_t i = top; i < end; ++i) {
+        if (!g_localRows[i].isFolder && !g_localRows[i].probed) files.push_back(g_localRows[i].path);
+    }
+    RequestLocalTrackInfo(GetParent(list), g_localFolderRevision, std::move(files));
+}
+
+static void PaintFluentFolders(HWND list, HDC dc, const RECT& client, const RECT& damage)
+{
+    FillFluentRect(dc, damage, g_fluent.paper);
+    const bool inside = !g_openLocalFolder.empty();
+    if (!ListView_GetItemCount(list)) {
+        const bool unavailable = inside && std::any_of(g_unavailableLocalFolders.begin(),
+            g_unavailableLocalFolders.end(), [](const auto& path) { return SameLocalPath(path, g_openLocalFolder); });
+        const wchar_t* text = g_localFolderLoading ? Tr("folders.loading", L"Загрузка...") :
+            unavailable ? Tr("folders.unavailable", L"Папка недоступна") :
+            inside ? Tr("folders.no_files", L"Нет подпапок или музыкальных файлов") : Tr("folders.empty", L"Нет добавленных папок");
+        DrawFluentText(dc, client, text, hListboxFont, g_fluent.subtle, DT_CENTER);
+        return;
+    }
+    const auto* activePath = g_localInProgress ? g_localQueue.Current() : nullptr;
+    for (int i = (std::max)(0, ListView_GetTopIndex(list)); i < ListView_GetItemCount(list); ++i) {
+        RECT row{};
+        if (!ListView_GetItemRect(list, i, &row, LVIR_BOUNDS) || row.top >= damage.bottom) break;
+        if (row.bottom <= damage.top || static_cast<size_t>(i) >= (inside ? g_localRows.size() : g_localFolders.size())) continue;
+        row.left = client.left;
+        row.right = client.right;
+        const UINT state = ListView_GetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED);
+        const auto* entry = inside ? &g_localRows[i] : nullptr;
+        const auto* track = entry && !entry->isFolder ? entry : nullptr;
+        const auto highlight = track && activePath && *activePath == track->path ? FluentListRowState::Accented :
+            (state & LVIS_SELECTED) ? FluentListRowState::Selected : FluentListRowState::Normal;
+        DrawFluentListRow(dc, list, row, highlight, (state & LVIS_FOCUSED) != 0, (i & 1) != 0);
+        const int size = FluentPx(kFluentStationThumbnail);
+        const int middle = (row.top + row.bottom) / 2;
+        const int left = row.left + FluentPx(9);
+        const RECT art = { left, middle - size / 2, left + size, middle - size / 2 + size };
+        if (track && track->info.thumbnail.size() == kLocalThumbnailSize * kLocalThumbnailSize) {
+            auto* pixels = reinterpret_cast<BYTE*>(const_cast<uint32_t*>(track->info.thumbnail.data()));
+            Gdiplus::Bitmap image(kLocalThumbnailSize, kLocalThumbnailSize, kLocalThumbnailSize * sizeof(uint32_t),
+                PixelFormat32bppARGB, pixels);
+            Gdiplus::Graphics graphics(dc);
+            graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            graphics.DrawImage(&image, art.left, art.top, size, size);
+        }
+        else {
+            FillFluentShape(dc, art, g_fluent.panel, FluentPx(kFluentMediaCornerRadius));
+            DrawUiIcon(dc, art, track ? kTrackThumbnailPlaceholderGlyph[0] : L'\uE8B7',
+                FluentLargePx(16), g_fluent.subtle);
+        }
+
+        const int textLeft = art.right + FluentPx(8), textRight = row.right - FluentPx(12);
+        const int lineHeight = FluentPx(17);
+        if (track) {
+            const auto& info = track->info;
+            const int top = middle - (lineHeight * 3) / 2;
+            DrawFluentText(dc, { textLeft, top, textRight, top + lineHeight },
+                info.title.empty() ? track->name.c_str() : info.title.c_str(), g_hFluentListHeadingFont, g_fluent.ink);
+            DrawFluentText(dc, { textLeft, top + lineHeight, textRight, top + 2 * lineHeight },
+                info.artist.c_str(), hListboxFont, g_fluent.ink);
+            DrawFluentText(dc, { textLeft, top + 2 * lineHeight, textRight, top + 3 * lineHeight },
+                info.album.c_str(), g_hFluentStationNameFont, g_fluent.subtle);
+        }
+        else if (entry) {
+            DrawFluentText(dc, { textLeft, row.top, textRight, row.bottom },
+                entry->name.c_str(), g_hFluentListHeadingFont, g_fluent.ink);
+        }
+        else {
+            const auto& path = g_localFolders[i];
+            auto name = std::filesystem::path(path).filename().wstring();
+            if (name.empty()) name = path;
+            const bool unavailable = std::any_of(g_unavailableLocalFolders.begin(), g_unavailableLocalFolders.end(),
+                [&](const auto& missing) { return SameLocalPath(missing, path); });
+            if (unavailable) name += L" \u00B7 " + TrString("folders.unavailable", L"Папка недоступна");
+            DrawFluentText(dc, { textLeft, middle - lineHeight, textRight, middle },
+                name.c_str(), g_hFluentListHeadingFont, g_fluent.ink);
+            DrawFluentText(dc, { textLeft, middle, textRight, middle + lineHeight },
+                path.c_str(), g_hFluentStationNameFont, g_fluent.subtle);
+        }
+    }
+}
+
+static LRESULT CALLBACK FluentBufferedListProc(HWND list, UINT msg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR listKind)
+{
+    if (msg == WM_ERASEBKGND) return 1;
+    const bool isStationList = listKind == 1;
+    const bool isFolderList = listKind == 2;
+    const bool isPlaylistCatalog = listKind == 3;
+    if ((isFolderList || isPlaylistCatalog) && msg == WM_GETDLGCODE && lParam &&
+        reinterpret_cast<MSG*>(lParam)->wParam == VK_RETURN) {
+        return DefSubclassProc(list, msg, wParam, lParam) | DLGC_WANTMESSAGE;
+    }
+    if ((isFolderList || isPlaylistCatalog) && msg == WM_KEYDOWN && wParam == VK_RETURN) {
+        if (!(lParam & (1LL << 30))) {
+            const int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+            if (isFolderList) ActivateLocalRow(GetParent(list), row);
+            else ActivateStationPlaylistRow(GetParent(list), row);
+        }
+        return 0;
+    }
+    const auto paintList = isStationList ? PaintFluentStationList :
+        isFolderList ? PaintFluentFolders : isPlaylistCatalog ? PaintFluentPlaylistCatalog : PaintFluentHistory;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT paint = {};
+        const HDC dc = BeginPaint(list, &paint);
+        RECT client = {};
+        GetClientRect(list, &client);
+        const RECT& damage = paint.rcPaint;
+        if (!IsRectEmpty(&damage)) {
+            if (isStationList) RequestStationThumbnails(list);
+            if (isFolderList) RequestVisibleLocalTracks(list);
+            const HDC buffer = CreateCompatibleDC(dc);
+            const HBITMAP bitmap = buffer ? CreateCompatibleBitmap(dc, client.right, client.bottom) : nullptr;
+            if (bitmap) {
+                const HGDIOBJ previous = SelectObject(buffer, bitmap);
+                paintList(list, buffer, client, damage);
+                BitBlt(dc, damage.left, damage.top, damage.right - damage.left, damage.bottom - damage.top,
+                    buffer, damage.left, damage.top, SRCCOPY);
+                SelectObject(buffer, previous);
+                DeleteObject(bitmap);
+            }
+            else paintList(list, dc, client, damage);
+            if (buffer) DeleteDC(buffer);
+        }
+        EndPaint(list, &paint);
+        return 0;
+    }
+    if (msg == WM_PRINTCLIENT) {
+        RECT client = {};
+        GetClientRect(list, &client);
+        paintList(list, reinterpret_cast<HDC>(wParam), client, client);
+        return 0;
+    }
+
+    if (isStationList && msg == WM_SHOWWINDOW && !wParam) RequestStationThumbnails(nullptr);
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(list, FluentBufferedListProc, subclassId);
+    if (!isStationList && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_UPDATEUISTATE)) {
+        const LRESULT result = DefSubclassProc(list, msg, wParam, lParam);
+        InvalidateRect(list, nullptr, FALSE);
+        return result;
+    }
+    return DefSubclassProc(list, msg, wParam, lParam);
+}
+
+static void CopyHistoryTrackTitle(HWND owner, const std::wstring& title)
+{
+    if (title.empty()) return;
+    const size_t length = (title.size() + 1) * sizeof(wchar_t);
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, length);
+    if (!data) return;
+
+    if (void* buffer = GlobalLock(data)) {
+        memcpy(buffer, title.c_str(), length);
+        GlobalUnlock(data);
+        if (OpenClipboard(owner)) {
+            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data)) {
+                data = nullptr;
+            }
+            CloseClipboard();
+        }
+    }
+    if (data) GlobalFree(data);
+}
+
+static void DrawFluentStatusBar(const DRAWITEMSTRUCT* item)
+{
+    const RECT target = item->rcItem;
+    const int width = target.right - target.left;
+    const int height = target.bottom - target.top;
+    if (width <= 0 || height <= 0) return;
+    HDC dc = CreateCompatibleDC(item->hDC);
+    HBITMAP bitmap = dc ? CreateCompatibleBitmap(item->hDC, width, height) : nullptr;
+    if (!bitmap) {
+        if (dc) DeleteDC(dc);
+        return;
+    }
+    HGDIOBJ old = SelectObject(dc, bitmap);
+    RECT rc = { 0, 0, width, height };
+    FillFluentRect(dc, rc, g_fluent.panel);
+    FillFluentRect(dc, { 0, 0, width, FluentPx(1) }, g_fluent.line);
+    const auto status = GetNowPlayingBarState();
+    rc.left += FluentPx(kFluentSidePadding);
+    rc.right -= FluentPx(kFluentSidePadding);
+    const wchar_t* live = status.live ? Tr("main.live", L"В эфире") : nullptr;
+    SIZE labelSize = {};
+    SIZE statusSize = {};
+    const auto font = SelectObject(dc, hListboxFont ? hListboxFont : GetStockObject(DEFAULT_GUI_FONT));
+    if (live) GetTextExtentPoint32W(dc, live, static_cast<int>(wcslen(live)), &labelSize);
+    GetTextExtentPoint32W(dc, status.text.c_str(), static_cast<int>(status.text.size()), &statusSize);
+    SelectObject(dc, font);
+
+    const int dot = FluentPx(6);
+    const int labelOffset = dot + FluentPx(6);
+    const int labelWidth = labelOffset + labelSize.cx + FluentPx(2);
+    const int liveWidth = labelWidth + FluentPx(10);
+    const int availableWidth = rc.right - rc.left;
+    const bool showLive = live && liveWidth < availableWidth;
+    const int contentWidth = statusSize.cx + (showLive ? liveWidth : 0);
+    rc.left += (std::max)(0, (availableWidth - contentWidth) / 2);
+    if (showLive) {
+        const int y = (rc.top + rc.bottom - dot) / 2;
+        FillFluentShape(dc, { rc.left, y, rc.left + dot, y + dot }, g_fluent.accent, (dot + 1) / 2);
+        DrawFluentText(dc, { rc.left + labelOffset, rc.top, rc.left + labelWidth, rc.bottom },
+            live, hListboxFont, g_fluent.accent);
+        rc.left += liveWidth;
+    }
+    DrawFluentText(dc, rc, status.text.c_str(), hListboxFont, g_fluent.subtle);
+
+    BitBlt(item->hDC, target.left, target.top, width, height, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+static LRESULT CALLBACK FluentSpectrumSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR)
+{
+    if (!CompactModeIsActive() && msg == WM_ERASEBKGND) return 1;
+    if (!CompactModeIsActive() && msg == WM_PAINT) {
+        PAINTSTRUCT paint = {};
+        HDC dc = BeginPaint(hwnd, &paint);
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        FillFluentRect(dc, rc, g_fluent.paper);
+        const COLORREF background = GetShowCQTStyle() == SpectrumStyle::Segments ? RGB(12, 22, 24) : RGB(0, 0, 0);
+        FillFluentShape(dc, rc, background, FluentPx(kFluentMediaCornerRadius));
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, FluentSpectrumSubclassProc, subclassId);
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
 static void FillTrayIconData(HWND hWnd, NOTIFYICONDATAW& nid)
@@ -2038,6 +4150,7 @@ static void RestoreMainWindow(HWND hWnd)
     SetForegroundWindow(hWnd);
 
     g_restoringFromTray = false;
+    if (!CompactModeIsActive()) redrawCoverImage(hWnd);
 }
 
 static void RestoreMainWindowFromTaskbar(HWND hWnd)
@@ -2055,6 +4168,7 @@ static void RestoreMainWindowFromTaskbar(HWND hWnd)
     ShowWindow(hWnd, SW_SHOW);
     BringWindowToTop(hWnd);
     SetForegroundWindow(hWnd);
+    if (!CompactModeIsActive()) redrawCoverImage(hWnd);
 }
 
 static void HideMainWindowToTray(HWND hWnd)
@@ -2107,8 +4221,9 @@ static void ShowTrayContextMenu(HWND hWnd, const POINT* anchorPoint = nullptr)
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-    AppendMenuW(hMenu, MF_STRING, IDC_BUTTON_PP, running.load() ? Tr("tray.stop", L"Остановить") : Tr("tray.play", L"Воспроизвести"));
-    HBITMAP hPlayIcon = CreateMenuGlyphBitmap(hWnd, running.load() ? L"\uE769" : L"\uE768");
+    const bool isPlaying = IsCompactModePlaybackRunning();
+    AppendMenuW(hMenu, MF_STRING, IDC_BUTTON_PP, isPlaying ? Tr("tray.stop", L"Остановить") : Tr("tray.play", L"Воспроизвести"));
+    HBITMAP hPlayIcon = CreateMenuGlyphBitmap(hWnd, isPlaying ? L"\uE769" : L"\uE768");
     SetMenuItemBitmapByCommand(hMenu, IDC_BUTTON_PP, hPlayIcon);
 
     AppendMenuW(hMenu, MF_STRING, IDC_BUTTON_REV, Tr("tray.prev", L"Предыдущая станция"));
@@ -2314,7 +4429,7 @@ static bool ValidateNewStationInput(HWND hDlg, HWND hNameEdit, HWND hUrlEdit, Pl
         return false;
     }
 
-    for (const PlaylistItem& existing : playlist) {
+    for (const PlaylistItem& existing : ViewedStations()) {
         if (TrimWide(existing.url) == url) {
             MessageBoxW(hDlg, Tr("add.msg.duplicate_url", L"Станция с таким URL уже есть в плейлисте."), Tr("add.title", L"Добавить станцию"), MB_OK | MB_ICONWARNING);
             SetFocus(hUrlEdit);
@@ -2510,7 +4625,10 @@ struct EditStationNameDialogState {
     bool accepted = false;
     bool done = false;
     std::wstring name;
+    std::wstring url;
+    std::wstring logo;
     HWND hNameEdit = nullptr;
+    HWND hLogoEdit = nullptr;
     HFONT hFont = nullptr;
     int fontPointSize = 10;
 };
@@ -2568,14 +4686,29 @@ static LRESULT CALLBACK EditStationNameDialogProc(HWND hWnd, UINT msg, WPARAM wP
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
             150, 20, 292, 24, hWnd, (HMENU)IDC_EDIT_ADD_STATION_NAME, GetModuleHandle(NULL), nullptr);
 
+        HWND hLabelUrl = CreateWindowExW(0, L"STATIC", Tr("add.url_label", L"URL:"),
+            WS_CHILD | WS_VISIBLE, 16, 56, 128, 20, hWnd, nullptr, GetModuleHandle(NULL), nullptr);
+        HWND hUrl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", state->url.c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
+            150, 54, 292, 24, hWnd, (HMENU)IDC_EDIT_ADD_STATION_URL, GetModuleHandle(NULL), nullptr);
+
+        HWND hLabelLogo = CreateWindowExW(0, L"STATIC", Tr("station.logo", L"Логотип:"),
+            WS_CHILD | WS_VISIBLE, 16, 90, 128, 20, hWnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        state->hLogoEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", state->logo.c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            150, 88, 292, 24, hWnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(state->hLogoEdit, EM_SETLIMITTEXT, 2048, 0);
+        SendMessageW(state->hLogoEdit, EM_SETCUEBANNER, FALSE,
+            reinterpret_cast<LPARAM>(Tr("station.logo.source", L"URL или путь к файлу")));
+
         HWND hOk = CreateWindowExW(0, L"BUTTON", Tr("common.ok", L"OK"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            262, 92, 82, 28, hWnd, (HMENU)IDOK, GetModuleHandle(NULL), nullptr);
+            262, 126, 82, 28, hWnd, (HMENU)IDOK, GetModuleHandle(NULL), nullptr);
         HWND hCancel = CreateWindowExW(0, L"BUTTON", Tr("common.cancel", L"Отмена"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            360, 92, 82, 28, hWnd, (HMENU)IDCANCEL, GetModuleHandle(NULL), nullptr);
+            360, 126, 82, 28, hWnd, (HMENU)IDCANCEL, GetModuleHandle(NULL), nullptr);
 
-        HWND controls[] = { hLabelName, state->hNameEdit, hOk, hCancel };
+        HWND controls[] = { hLabelName, state->hNameEdit, hLabelUrl, hUrl, hLabelLogo, state->hLogoEdit, hOk, hCancel };
         for (HWND hCtl : controls) {
             if (hCtl) SendMessageW(hCtl, WM_SETFONT, (WPARAM)hFont, TRUE);
         }
@@ -2592,6 +4725,14 @@ static LRESULT CALLBACK EditStationNameDialogProc(HWND hWnd, UINT msg, WPARAM wP
         switch (LOWORD(wParam)) {
         case IDOK:
             if (state && ValidateStationNameInput(hWnd, state->hNameEdit, state->name)) {
+                const std::wstring logo = TrimWide(GetWindowTextString(state->hLogoEdit));
+                if (logo.find_first_of(L"\"\r\n") != std::wstring::npos) {
+                    MessageBoxW(hWnd, Tr("station.logo.invalid", L"Укажите URL или путь без кавычек."),
+                        Tr("main.station_properties", L"Свойства станции"), MB_OK | MB_ICONWARNING);
+                    SetFocus(state->hLogoEdit);
+                    return 0;
+                }
+                state->logo = logo;
                 state->accepted = true;
                 state->done = true;
                 ShowWindow(hWnd, SW_HIDE);
@@ -2622,7 +4763,7 @@ static LRESULT CALLBACK EditStationNameDialogProc(HWND hWnd, UINT msg, WPARAM wP
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
-static bool ShowEditStationNameDialog(HWND hOwner, std::wstring& name)
+static bool ShowEditStationNameDialog(HWND hOwner, std::wstring& name, const std::wstring& url, std::wstring& logo)
 {
     const wchar_t kClassName[] = L"IRPFFmpegEditStationNameDialog";
     static bool registered = false;
@@ -2645,18 +4786,20 @@ static bool ShowEditStationNameDialog(HWND hOwner, std::wstring& name)
     RECT ownerRc = {};
     GetWindowRect(hOwner, &ownerRc);
     const int width = 480;
-    const int height = 165;
+    const int height = 199;
     const int x = ownerRc.left + ((ownerRc.right - ownerRc.left) - width) / 2;
     const int y = ownerRc.top + ((ownerRc.bottom - ownerRc.top) - height) / 2;
 
     EditStationNameDialogState state;
     state.fontPointSize = kAddStationDialogFontPt;
     state.name = name;
+    state.url = url;
+    state.logo = logo;
 
     HWND hDlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         kClassName,
-        Tr("edit_station.title", L"Изменить название станции"),
+        Tr("main.station_properties", L"Свойства станции"),
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
         x, y, width, height,
         hOwner,
@@ -2697,13 +4840,25 @@ static bool ShowEditStationNameDialog(HWND hOwner, std::wstring& name)
 
     if (state.accepted) {
         name = std::move(state.name);
+        logo = std::move(state.logo);
         return true;
     }
     return false;
 }
 
+static bool SaveViewedPlaylist(HWND hDlg, const std::vector<PlaylistItem>& stations)
+{
+    if (SavePlaylistToM3U(g_openStationPlaylist, stations)) return true;
+    MessageBoxW(hDlg, Tr("playlists.save_error", L"Плейлист не сохранён. Проверьте доступ к файлу или обновите список."),
+        MAIN_WINDOW_TITLE, MB_OK | MB_ICONERROR);
+    return false;
+}
+
 static bool AddStationToPlaylist(HWND hDlg)
 {
+    auto* entry = FindRadioPlaylist(g_openStationPlaylist);
+    if (!entry || !entry->loaded || entry->loading) return false;
+    auto& playlist = entry->stations;
     PlaylistItem item;
     if (!ShowAddStationDialog(hDlg, item)) {
         return false;
@@ -2717,7 +4872,7 @@ static bool AddStationToPlaylist(HWND hDlg)
     std::vector<PlaylistItem> updatedPlaylist = playlist;
     updatedPlaylist.push_back(item);
 
-    if (!SavePlaylistToM3U(L"playlist.m3u", updatedPlaylist)) {
+    if (!SaveViewedPlaylist(hDlg, updatedPlaylist)) {
         return false;
     }
 
@@ -2727,26 +4882,24 @@ static bool AddStationToPlaylist(HWND hDlg)
     LVITEMW lvi = {};
     lvi.mask = LVIF_TEXT;
     lvi.iItem = index;
-    std::wstring displayName = GetPlaylistDisplayName(index);
+    std::wstring displayName = playlist[index].name;
     lvi.pszText = const_cast<LPWSTR>(displayName.c_str());
     ListView_InsertItem(hListView, &lvi);
-    ListView_SetItemText(hListView, index, 1, const_cast<LPWSTR>(playlist[index].url.c_str()));
-
-    SetStationNameColumnWidth(hListView);
-    ListView_SetColumnWidth(hListView, 1, LVSCW_AUTOSIZE);
-    int cur = ListView_GetColumnWidth(hListView, 1);
-    ListView_SetColumnWidth(hListView, 1, cur + 128);
 
     ListView_SetItemState(hListView, index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     ListView_SetSelectionMark(hListView, index);
     ListView_EnsureVisible(hListView, index, FALSE);
 
-    savePlaylistToDat(L"app.dat", playlist, g_currentlyPlayingIndex);
+    entry->selectedUrl = item.url;
+    SaveAppSettings();
     return true;
 }
 
 static bool DeleteStationFromPlaylist(HWND hDlg, int index)
 {
+    auto* entry = FindRadioPlaylist(g_openStationPlaylist);
+    if (!entry || !entry->loaded || entry->loading) return false;
+    auto& playlist = entry->stations;
     if (index < 0 || index >= static_cast<int>(playlist.size())) {
         return false;
     }
@@ -2756,48 +4909,35 @@ static bool DeleteStationFromPlaylist(HWND hDlg, int index)
         return false;
     }
 
-    const bool deletingCurrentStation = (index == g_currentlyPlayingIndex);
-    if (deletingCurrentStation && running.load()) {
-        if (g_is_recording.load()) {
-            g_rec_semafor.store(false);
-            // находится в file_recording.cpp
-            StopRecording();
+    const auto removedUrl = playlist[index].url;
+    const bool deletingCurrentStation = index == ViewedPlayingRow();
+    const bool stepAfterDelete = deletingCurrentStation && !g_localMode && running.load();
+    std::vector<PlaylistItem> updatedPlaylist = playlist;
+    updatedPlaylist.erase(updatedPlaylist.begin() + index);
+    if (!SaveViewedPlaylist(hDlg, updatedPlaylist)) return false;
 
-            HWND hRec = GetDlgItem(hDlg, IDC_BUTTON_REC);
-            if (hRec) {
-                InvalidateRect(hRec, NULL, TRUE);
-                UpdateWindow(hRec);
-            }
+    if (stepAfterDelete) {
+        StopRecording();
+        if (HWND hRec = GetDlgItem(hDlg, IDC_BUTTON_REC)) {
+            InvalidateRect(hRec, nullptr, FALSE);
         }
 
         StopPlaybackAsync();
     }
 
-    std::vector<PlaylistItem> updatedPlaylist = playlist;
-    updatedPlaylist.erase(updatedPlaylist.begin() + index);
-
-    if (!SavePlaylistToM3U(L"playlist.m3u", updatedPlaylist)) {
-        return false;
-    }
-
-    if (index == g_currentlyPlayingIndex) {
+    if (deletingCurrentStation) {
         UpdatePlayingIndicator(index, -1);
-        g_currentlyPlayingIndex = -1;
-    }
-    else if (index < g_currentlyPlayingIndex) {
-        --g_currentlyPlayingIndex;
+        g_activeRadio = {};
+        g_activeRadioFallback = {};
     }
 
-    if (index == g_previousStationIndex) {
-        g_previousStationIndex = -1;
-    }
-    else if (index < g_previousStationIndex) {
-        --g_previousStationIndex;
+    if (SameLocalPath(g_previousRadio.playlistPath, g_openStationPlaylist) && g_previousRadio.url == removedUrl) {
+        g_previousRadio = {};
     }
 
     playlist.swap(updatedPlaylist);
     ListView_DeleteItem(hListView, index);
-    SetStationNameColumnWidth(hListView);
+    InvalidateNowPlayingBar(hDlg);
 
     const int count = ListView_GetItemCount(hListView);
     int selectIndex = -1;
@@ -2807,22 +4947,26 @@ static bool DeleteStationFromPlaylist(HWND hDlg, int index)
         ListView_SetSelectionMark(hListView, selectIndex);
     }
 
-    if (deletingCurrentStation && selectIndex >= 0) {
+    entry->selectedUrl = selectIndex >= 0 ? playlist[selectIndex].url : std::wstring{};
+    if (stepAfterDelete && selectIndex >= 0) {
         PlayAtIndex(selectIndex);
     }
 
-    savePlaylistToDat(L"app.dat", playlist, g_currentlyPlayingIndex);
+    SaveAppSettings();
 
     return true;
 }
 
 static bool SaveStationFromPlaylist(HWND hDlg, int index)
 {
+    auto* entry = FindRadioPlaylist(g_openStationPlaylist);
+    if (!entry || !entry->loaded || entry->loading) return false;
+    auto& playlist = entry->stations;
     if (index < 0 || index >= static_cast<int>(playlist.size())) {
         return false;
     }
 
-    std::wstring stationName = GetPlaylistDisplayName(index);
+    std::wstring stationName = GetPlaylistDisplayName(playlist[index]);
     stationName = TrimWide(stationName);
     if (stationName.empty()) {
         return false;
@@ -2833,22 +4977,16 @@ static bool SaveStationFromPlaylist(HWND hDlg, int index)
     playlist[index].name_icy.clear();
     playlist[index].disable_name_icy = true;
 
-    if (!SavePlaylistToM3U(L"playlist.m3u", playlist)) {
+    if (!SaveViewedPlaylist(hDlg, playlist)) {
         playlist[index] = std::move(oldItem);
         return false;
     }
 
-    savePlaylistToDat(L"app.dat", playlist, g_currentlyPlayingIndex);
+    SaveAppSettings();
 
     HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
     if (hListView) {
-        std::wstring displayName = stationName;
-        if (index == g_currentlyPlayingIndex) {
-            displayName = kPlaylistPlayingIcon + displayName;
-        }
-        ListView_SetItemText(hListView, index, 0, const_cast<LPWSTR>(displayName.c_str()));
-        ListView_SetItemText(hListView, index, 1, const_cast<LPWSTR>(playlist[index].url.c_str()));
-        SetStationNameColumnWidth(hListView);
+        ListView_SetItemText(hListView, index, 0, const_cast<LPWSTR>(stationName.c_str()));
     }
 
     InvalidateNowPlayingBar(hDlg);
@@ -2857,36 +4995,37 @@ static bool SaveStationFromPlaylist(HWND hDlg, int index)
 
 static bool EditStationNameInPlaylist(HWND hDlg, int index)
 {
+    auto* entry = FindRadioPlaylist(g_openStationPlaylist);
+    if (!entry || !entry->loaded || entry->loading) return false;
+    auto& playlist = entry->stations;
     if (index < 0 || index >= static_cast<int>(playlist.size())) {
         return false;
     }
 
-    std::wstring stationName = GetPlaylistDisplayName(index);
-    if (!ShowEditStationNameDialog(hDlg, stationName)) {
+    std::wstring stationName = playlist[index].name;
+    std::wstring logo = playlist[index].logo;
+    if (!ShowEditStationNameDialog(hDlg, stationName, playlist[index].url, logo)) {
         return false;
     }
 
     PlaylistItem oldItem = playlist[index];
     playlist[index].name = stationName;
+    playlist[index].logo = std::move(logo);
     playlist[index].name_icy.clear();
     playlist[index].disable_name_icy = true;
 
-    if (!SavePlaylistToM3U(L"playlist.m3u", playlist)) {
+    if (!SaveViewedPlaylist(hDlg, playlist)) {
         playlist[index] = std::move(oldItem);
         return false;
     }
 
-    savePlaylistToDat(L"app.dat", playlist, g_currentlyPlayingIndex);
+    SaveAppSettings();
 
     HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
     if (hListView) {
-        std::wstring displayName = stationName;
-        if (index == g_currentlyPlayingIndex) {
-            displayName = kPlaylistPlayingIcon + displayName;
-        }
-        ListView_SetItemText(hListView, index, 0, const_cast<LPWSTR>(displayName.c_str()));
-        ListView_SetItemText(hListView, index, 1, const_cast<LPWSTR>(playlist[index].url.c_str()));
-        SetStationNameColumnWidth(hListView);
+        if (!playlist[index].logo.empty()) g_stationLogos.erase(playlist[index].logo);
+        ListView_SetItemText(hListView, index, 0, const_cast<LPWSTR>(stationName.c_str()));
+        InvalidateStationRow(hListView, index);
     }
 
     InvalidateNowPlayingBar(hDlg);
@@ -2896,9 +5035,11 @@ static bool EditStationNameInPlaylist(HWND hDlg, int index)
 static void FillListViewFromPlaylist(HWND hListView)
 {
     if (!hListView) return;
+    const auto& playlist = ViewedStations();
 
     // Отключаем перерисовку, чтобы избежать мерцания при вставке множества элементов
-    SendMessage(hListView, WM_SETREDRAW, FALSE, 0);
+    const bool visible = (GetWindowLongPtrW(hListView, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (visible) SendMessageW(hListView, WM_SETREDRAW, FALSE, 0);
 
     // Очистим и заполним
     ListView_DeleteAllItems(hListView);
@@ -2908,190 +5049,229 @@ static void FillListViewFromPlaylist(HWND hListView)
 
     for (int i = 0; i < static_cast<int>(playlist.size()); ++i) {
         lvi.iItem = i;
-        std::wstring displayName = GetPlaylistDisplayName(i);
+        const std::wstring& displayName = playlist[i].name.empty() ? playlist[i].url : playlist[i].name;
         lvi.pszText = const_cast<LPWSTR>(displayName.c_str());
         ListView_InsertItem(hListView, &lvi);
-        ListView_SetItemText(hListView, i, 1, const_cast<LPWSTR>(playlist[i].url.c_str()));
     }
 
-    // Настроим ширину колонок
-    SetStationNameColumnWidth(hListView);
-    ListView_SetColumnWidth(hListView, 1, LVSCW_AUTOSIZE);
-    int cur = ListView_GetColumnWidth(hListView, 1);
-    ListView_SetColumnWidth(hListView, 1, cur + 128);
-
-    // Включаем перерисовку и принудительно обновляем контрол
-    SendMessage(hListView, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(hListView, NULL, TRUE);
-    UpdateWindow(hListView);
+    if (visible) SendMessageW(hListView, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(hListView, nullptr, FALSE);
 }
 
-static bool IsPlaylistOutdatedAgainstM3U(const std::vector<PlaylistItem>& currentPlaylist)
-{
-    if (!PathFileExistsW(L"playlist.m3u")) {
-        return false;
-    }
-
-    std::vector<PlaylistItem> m3uPlaylist;
-    loadPlaylist(L"playlist.m3u", m3uPlaylist);
-
-    if (m3uPlaylist.empty()) {
-        return false;
-    }
-    if (currentPlaylist.size() != m3uPlaylist.size()) {
-        return true;
-    }
-
-    for (size_t i = 0; i < currentPlaylist.size(); ++i) {
-        if (currentPlaylist[i].url != m3uPlaylist[i].url) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-static void PreserveIcyNameDisableFlagsByUrl(const std::vector<PlaylistItem>& sourcePlaylist,
+static void PreserveStationStateByUrl(const std::vector<PlaylistItem>& sourcePlaylist,
     std::vector<PlaylistItem>& targetPlaylist)
 {
+    std::unordered_map<std::wstring_view, const PlaylistItem*> byUrl;
+    byUrl.reserve(sourcePlaylist.size());
+    for (const auto& source : sourcePlaylist) {
+        if (!source.url.empty()) byUrl.try_emplace(source.url, &source);
+    }
     for (PlaylistItem& target : targetPlaylist) {
-        if (target.url.empty()) {
-            continue;
-        }
-        for (const PlaylistItem& source : sourcePlaylist) {
-            if (source.url == target.url) {
-                target.disable_name_icy = source.disable_name_icy;
-                break;
-            }
+        if (const auto source = byUrl.find(target.url); source != byUrl.end()) {
+            target.disable_name_icy = source->second->disable_name_icy;
+            target.lastTrack = source->second->lastTrack;
+            if (!target.disable_name_icy) target.name_icy = source->second->name_icy;
         }
     }
 }
 
-void StopPlaylistNameResolveThread()
+static bool IsRegisteredPlaylist(const std::wstring& path)
 {
-    g_stopPlaylistNameResolveThread.store(true);
-    if (g_playlistNameResolveThread.joinable()) {
-        g_playlistNameResolveThread.join();
+    return std::any_of(g_stationPlaylistPaths.begin(), g_stationPlaylistPaths.end(),
+        [&](const auto& registered) { return SameLocalPath(registered, path); });
+}
+
+static void QueuePlaylistNameResolution(const std::wstring& path, const RadioPlaylist& entry)
+{
+    std::lock_guard lock(g_playlistNameMutex);
+    auto& jobs = g_playlistNameJobs;
+    jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [&](const auto& job) {
+        return SameLocalPath(job.path, path);
+    }), jobs.end());
+    for (const auto& station : entry.stations) {
+        if (!station.url.empty() && (station.name.empty() || station.name == station.url)) {
+            jobs.push_back({ path, station.url, {}, entry.revision });
+        }
+    }
+    if (jobs.empty()) return;
+    if (!g_playlistNameResolveThread.joinable()) {
+        g_playlistNameResolveThread = std::thread([] {
+            for (;;) {
+                PlaylistNameResolvedPayload job;
+                {
+                    std::unique_lock lock(g_playlistNameMutex);
+                    g_playlistNameWake.wait(lock, [] { return g_playlistNamesStopping || !g_playlistNameJobs.empty(); });
+                    if (g_playlistNamesStopping) return;
+                    job = std::move(g_playlistNameJobs.front());
+                    g_playlistNameJobs.pop_front();
+                }
+                job.name = ResolveStationNameFromUrl(job.url);
+                if (job.name.empty()) continue;
+                std::lock_guard lock(g_playlistNameMutex);
+                if (g_playlistNamesStopping) return;
+                auto payload = std::make_unique<PlaylistNameResolvedPayload>(std::move(job));
+                if (PostMessageW(g_hMainWnd, WM_APP_PLAYLIST_NAME_RESOLVED, 0,
+                        reinterpret_cast<LPARAM>(payload.get()))) payload.release();
+            }
+        });
+    }
+    g_playlistNameWake.notify_one();
+}
+
+static void RequestStationPlaylistLoad(const std::wstring& path, RadioPlaylist& entry)
+{
+    std::lock_guard lock(g_stationPlaylistLoadMutex);
+    entry.revision = ++g_stationPlaylistRevision;
+    entry.loading = true;
+    auto& jobs = g_stationPlaylistLoadJobs;
+    jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [&](const auto& job) {
+        return SameLocalPath(job.path, path);
+    }), jobs.end());
+    jobs.push_front({ path, entry.revision });
+    if (!g_stationPlaylistLoader.joinable()) {
+        g_stationPlaylistLoader = std::thread([] {
+            for (;;) {
+                PlaylistLoadResult result;
+                {
+                    std::unique_lock lock(g_stationPlaylistLoadMutex);
+                    g_stationPlaylistLoadWake.wait(lock, [] {
+                        return g_stationPlaylistLoaderStopping || !g_stationPlaylistLoadJobs.empty();
+                    });
+                    if (g_stationPlaylistLoaderStopping) return;
+                    static_cast<PlaylistLoadRequest&>(result) = std::move(g_stationPlaylistLoadJobs.front());
+                    g_stationPlaylistLoadJobs.pop_front();
+                }
+                BY_HANDLE_FILE_INFORMATION before{};
+                result.readable = ReadPlaylistVersion(result.path, before) &&
+                    loadPlaylist(result.path, result.stations, result.text) &&
+                    ReadPlaylistVersion(result.path, result.version) && SamePlaylistVersion(before, result.version);
+                std::lock_guard lock(g_stationPlaylistLoadMutex);
+                if (g_stationPlaylistLoaderStopping) return;
+                g_stationPlaylistLoadResults.push_back(std::move(result));
+                PostMessageW(g_hMainWnd, WM_APP_STATION_PLAYLIST_LOADED, 0, 0);
+            }
+        });
+    }
+    g_stationPlaylistLoadWake.notify_one();
+}
+
+static void StopStationPlaylistWorkers(HWND hDlg)
+{
+    {
+        std::lock_guard lock(g_stationPlaylistLoadMutex);
+        g_stationPlaylistLoaderStopping = true;
+    }
+    {
+        std::lock_guard lock(g_playlistNameMutex);
+        g_playlistNamesStopping = true;
+    }
+    g_stationPlaylistLoadWake.notify_one();
+    g_playlistNameWake.notify_one();
+    if (g_stationPlaylistLoader.joinable()) g_stationPlaylistLoader.join();
+    if (g_playlistNameResolveThread.joinable()) g_playlistNameResolveThread.join();
+    MSG message{};
+    while (PeekMessageW(&message, hDlg, WM_APP_PLAYLIST_NAME_RESOLVED, WM_APP_PLAYLIST_NAME_RESOLVED, PM_REMOVE)) {
+        delete reinterpret_cast<PlaylistNameResolvedPayload*>(message.lParam);
     }
 }
 
-void StartPlaylistNameResolveThread()
+static void RebuildViewedStationList(HWND hDlg)
 {
-    StopPlaylistNameResolveThread();
-    
-    std::vector<std::pair<int, std::wstring>> pending;
-    pending.reserve(playlist.size());
+    const HWND list = GetDlgItem(hDlg, IDC_LIST_URL);
+    FillListViewFromPlaylist(list);
+    const auto* entry = FindRadioPlaylist(g_openStationPlaylist);
+    if (!entry || !entry->loaded) return;
+    const int selected = FindStationRow(entry->stations, entry->selectedUrl);
+    const int playing = ViewedPlayingRow();
+    if (selected >= 0) SelectLocalBrowseRow(list, selected);
+    if (playing >= 0) PositionPlayingStation(list, playing);
+    RequestStationThumbnails(list);
+}
 
-    for (int i = 0; i < static_cast<int>(playlist.size()); ++i) {
-        if (playlist[i].url.empty()) continue;
-        if (playlist[i].name.empty() || playlist[i].name == playlist[i].url) {
-            pending.emplace_back(i, playlist[i].url);
-        }
+static void OpenStationPlaylist(HWND hDlg, std::wstring path, bool refresh)
+{
+    g_restoreStationPlaylistPath.clear();
+    const auto previousPath = g_openStationPlaylist;
+    const HWND list = GetDlgItem(hDlg, IDC_LIST_URL);
+    if (auto* previous = FindRadioPlaylist(g_openStationPlaylist); previous && previous->loaded) {
+        const int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (row >= 0 && row < static_cast<int>(previous->stations.size())) previous->selectedUrl = previous->stations[row].url;
     }
-
-    if (pending.empty()) {
-        return;
+    if (!path.empty() && !IsRegisteredPlaylist(path)) return;
+    const bool changed = !SameLocalPath(path, g_openStationPlaylist);
+    g_openStationPlaylist = std::move(path);
+    if (auto* entry = FindRadioPlaylist(g_openStationPlaylist); entry) {
+        if (entry->loaded) g_lastStationPlaylist = g_openStationPlaylist;
+        if (!entry->loading && (refresh || !entry->loaded)) RequestStationPlaylistLoad(g_openStationPlaylist, *entry);
     }
+    ShowSelectedMainList(hDlg);
+    if (changed) RebuildViewedStationList(hDlg);
+    else InvalidateRect(list, nullptr, FALSE);
+    if (!g_openStationPlaylist.empty()) SetFocus(list);
+    else {
+        const HWND catalog = GetDlgItem(hDlg, IDC_PLAYLIST_LIST);
+        const auto previous = std::find_if(g_stationPlaylistPaths.begin(), g_stationPlaylistPaths.end(),
+            [&](const auto& registered) { return SameLocalPath(registered, previousPath); });
+        if (previous != g_stationPlaylistPaths.end()) {
+            SelectLocalBrowseRow(catalog, static_cast<int>(previous - g_stationPlaylistPaths.begin()));
+        }
+        if (IsWindowVisible(catalog)) SetFocus(catalog);
+    }
+}
 
-    g_stopPlaylistNameResolveThread.store(false);
-    const unsigned long generation = g_playlistNameResolveGeneration.fetch_add(1) + 1;
+static void ActivateStationPlaylistRow(HWND hDlg, int row)
+{
+    if (row >= 0 && row < static_cast<int>(g_stationPlaylistPaths.size())) {
+        OpenStationPlaylist(hDlg, g_stationPlaylistPaths[row]);
+    }
+}
 
-    g_playlistNameResolveThread = std::thread([pending = std::move(pending), generation]() {
-        for (const auto& entry : pending) {
-            if (g_stopPlaylistNameResolveThread.load()) {
-                break;
-            }
-
-            std::wstring stationName = ResolveStationNameFromUrl(entry.second);
-            if (g_stopPlaylistNameResolveThread.load()) {
-                break;
-            }
-            if (stationName.empty()) {
-                continue;
-            }
-
-            auto* payload = new PlaylistNameResolvedPayload();
-            payload->generation = generation;
-            payload->index = entry.first;
-            payload->url = entry.second;
-            payload->name = std::move(stationName);
-
-            if (!g_hMainWnd || !PostMessageW(g_hMainWnd, WM_APP_PLAYLIST_NAME_RESOLVED, 0, (LPARAM)payload)) {
-                delete payload;
-                break;
+static void ChooseStationPlaylist(HWND hDlg)
+{
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(com)) return;
+    std::wstring path;
+    IFileOpenDialog* dialog = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+        DWORD options = 0;
+        const COMDLG_FILTERSPEC filter{ L"M3U (*.m3u)", L"*.m3u" };
+        dialog->SetFileTypes(1, &filter);
+        dialog->SetTitle(Tr("playlists.add", L"Добавить плейлист"));
+        if (SUCCEEDED(dialog->GetOptions(&options)) &&
+            SUCCEEDED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
+                FOS_NOCHANGEDIR)) &&
+            SUCCEEDED(dialog->Show(hDlg))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item))) {
+                PWSTR file = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &file))) {
+                    path = NormalizeStationPlaylistPath(file);
+                    CoTaskMemFree(file);
+                }
+                item->Release();
             }
         }
-    });
+        dialog->Release();
+    }
+    CoUninitialize();
+    if (path.empty()) return;
+    if (!IsRegisteredPlaylist(path)) {
+        if (g_stationPlaylistPaths.size() >= kMaxStationPlaylists) {
+            MessageBoxW(hDlg, Tr("playlists.limit", L"Список плейлистов заполнен."), MAIN_WINDOW_TITLE,
+                MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        g_stationPlaylists.try_emplace(path);
+        g_stationPlaylistPaths.push_back(path);
+        ListView_SetItemCount(GetDlgItem(hDlg, IDC_PLAYLIST_LIST), static_cast<int>(g_stationPlaylistPaths.size()));
+    }
+    OpenStationPlaylist(hDlg, path);
+    SaveAppSettings();
 }
 
 static void ReloadPlaylistFromM3U()
 {
-    StopPlaylistNameResolveThread();
-
-    // Сохраняем URL текущей воспроизводимой станции (если есть)
-    std::wstring savedUrl;
-    int oldIndex = g_currentlyPlayingIndex;
-    if (oldIndex != -1 && oldIndex < static_cast<int>(playlist.size())) {
-        savedUrl = playlist[oldIndex].url;
-    }
-
-    std::wstring savedPreviousUrl;
-    if (g_previousStationIndex != -1 &&
-        g_previousStationIndex < static_cast<int>(playlist.size())) {
-        savedPreviousUrl = playlist[g_previousStationIndex].url;
-    }
-
-    // Перезагружаем плейлист
-    std::vector<PlaylistItem> previousPlaylist = playlist;
-    std::vector<PlaylistItem> tmp;
-    loadPlaylist(L"playlist.m3u", tmp);
-    PreserveIcyNameDisableFlagsByUrl(previousPlaylist, tmp);
-    playlist = std::move(tmp);
-
-    if (g_hMainWnd) {
-        HWND hListView = GetDlgItem(g_hMainWnd, IDC_LIST_URL);
-        if (hListView) {
-            FillListViewFromPlaylist(hListView);
-
-            // После перезагрузки пытаемся найти станцию с тем же URL
-            int foundIndex = -1;
-            if (!savedUrl.empty()) {
-                for (int i = 0; i < static_cast<int>(playlist.size()); ++i) {
-                    if (playlist[i].url == savedUrl) {
-                        foundIndex = i;
-                        break;
-                    }
-                }
-            }
-
-            int foundPreviousIndex = -1;
-            if (!savedPreviousUrl.empty()) {
-                for (int i = 0; i < static_cast<int>(playlist.size()); ++i) {
-                    if (playlist[i].url == savedPreviousUrl) {
-                        foundPreviousIndex = i;
-                        break;
-                    }
-                }
-            }
-
-            // Перед удалением/установкой индикатора убедимся, что старый индекс валидный в новом списке
-            int prevIndexToRemove = (oldIndex != -1 && oldIndex < ListView_GetItemCount(hListView)) ? oldIndex : -1;
-
-            if (foundIndex != -1) {
-                UpdatePlayingIndicator(prevIndexToRemove, foundIndex);
-                g_currentlyPlayingIndex = foundIndex;
-                PositionPlayingStation(hListView, foundIndex);
-            }
-            else {
-                UpdatePlayingIndicator(prevIndexToRemove, -1);
-                g_currentlyPlayingIndex = -1;
-            }
-
-            g_previousStationIndex = (foundPreviousIndex != foundIndex) ? foundPreviousIndex : -1;
-
-            StartPlaylistNameResolveThread();
-        }
-    }
+    if (!g_openStationPlaylist.empty()) OpenStationPlaylist(g_hMainWnd, g_openStationPlaylist, true);
 }
 
 static void SyncStereoWidthPercentFromDialog(HWND hDlg, bool normalizeText)
@@ -3101,6 +5281,7 @@ static void SyncStereoWidthPercentFromDialog(HWND hDlg, bool normalizeText)
 
     if (translated) {
         g_stereoWidthPercent = (std::max)(0, (std::min)(100, static_cast<int>(rawValue)));
+        UpdateLocalPlaybackEffects();
     }
 
     if (normalizeText) {
@@ -3239,6 +5420,7 @@ INT_PTR CALLBACK SettingsDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
             {
                 g_enableSpeechIntelligibilityCompressor =
                     (SendDlgItemMessageW(hDlg, IDC_CHECK_SPEECH_INTELLIGIBILITY_COMPRESSOR, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                UpdateLocalPlaybackEffects();
             }
             return (INT_PTR)TRUE;
 
@@ -3247,6 +5429,7 @@ INT_PTR CALLBACK SettingsDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
             {
                 g_enableLufsGainNormalizer =
                     (SendDlgItemMessageW(hDlg, IDC_CHECK_LUFS_GAIN_NORMALIZER, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                UpdateLocalPlaybackEffects();
                 if (!g_enableLufsGainNormalizer) {
                     g_lufsNormalizerStatus.clear();
                     InvalidateNowPlayingBar(g_hMainWnd);
@@ -3259,6 +5442,7 @@ INT_PTR CALLBACK SettingsDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
             {
                 g_enableExciter =
                     (SendDlgItemMessageW(hDlg, IDC_CHECK_EXCITER, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                UpdateLocalPlaybackEffects();
             }
             return (INT_PTR)TRUE;
 
@@ -3267,6 +5451,7 @@ INT_PTR CALLBACK SettingsDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
             {
                 g_enableDeepBass =
                     (SendDlgItemMessageW(hDlg, IDC_CHECK_DEEP_BASS, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                UpdateLocalPlaybackEffects();
             }
             return (INT_PTR)TRUE;
 
@@ -3275,6 +5460,7 @@ INT_PTR CALLBACK SettingsDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
             {
                 g_enableLimiterGainRider =
                     (SendDlgItemMessageW(hDlg, IDC_CHECK_LIMITER_GAIN_RIDER, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                UpdateLocalPlaybackEffects();
                 if (!g_enableLimiterGainRider) {
                     g_limiterRiderStatus.clear();
                     InvalidateNowPlayingBar(g_hMainWnd);
@@ -3316,6 +5502,21 @@ INT_PTR CALLBACK SettingsDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
             }
             return (INT_PTR)TRUE;
 
+        case IDC_COMBO_SPECTRUM_STYLE:
+            if (notif == CBN_SELCHANGE) {
+                const LRESULT row = SendDlgItemMessageW(hDlg, IDC_COMBO_SPECTRUM_STYLE, CB_GETCURSEL, 0, 0);
+                if (row != CB_ERR) {
+                    const LRESULT value = SendDlgItemMessageW(hDlg, IDC_COMBO_SPECTRUM_STYLE, CB_GETITEMDATA, row, 0);
+                    if (value == static_cast<LRESULT>(SpectrumStyle::Segments) ||
+                        value == static_cast<LRESULT>(SpectrumStyle::Fire)) {
+                        SetShowCQTStyle(static_cast<SpectrumStyle>(value));
+                        if (g_hStatic) InvalidateRect(g_hStatic, nullptr, FALSE);
+                        SaveAppSettings();
+                    }
+                }
+            }
+            return (INT_PTR)TRUE;
+
         case IDC_COMBO_LANGUAGE:
             if (notif == CBN_SELCHANGE)
             {
@@ -3326,7 +5527,7 @@ INT_PTR CALLBACK SettingsDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
                     const auto& languageOptions = GetAvailableLanguages();
                     if (itemData >= 0 && static_cast<size_t>(itemData) < languageOptions.size()) {
                         if (LoadLanguageById(languageOptions[static_cast<size_t>(itemData)].id)) {
-                            savePlaylistToDat(L"app.dat", playlist, g_currentlyPlayingIndex);
+                            SaveAppSettings();
                             ApplySettingsDialogLanguage(hDlg);
                             SetupSettingsDialogTooltips(hDlg);
                             ApplyMainDialogLanguage(g_hMainWnd);
@@ -3413,7 +5614,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     // Инициализация common controls
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_STANDARD_CLASSES;
+    icc.dwICC = ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES;
     InitCommonControlsEx(&icc);
 
     g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
@@ -3492,54 +5693,61 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             return (INT_PTR)FALSE;
         }
 
-        if (!initCoverRenderer(hDlg)) {
-            //MessageBox(hDlg, L"Failed to init cover renderer", L"Error", MB_OK);
-        }
+        g_fluentDpi = GetDpiForWindow(hDlg);
+        if (!g_fluentDpi) g_fluentDpi = 96;
+        RECT frame = {};
+        AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(hDlg, GWL_STYLE)), FALSE,
+            static_cast<DWORD>(GetWindowLongPtrW(hDlg, GWL_EXSTYLE)), g_fluentDpi);
+        MONITORINFO monitor = { sizeof(monitor) };
+        const bool hasWorkArea = GetMonitorInfoW(MonitorFromWindow(hDlg, MONITOR_DEFAULTTOPRIMARY), &monitor) != FALSE;
+        const RECT& work = monitor.rcWork;
+        const int workWidth = work.right - work.left;
+        const int workHeight = work.bottom - work.top;
+        const int frameWidth = frame.right - frame.left;
+        const int preferredWidth = FluentPx(960) + frameWidth;
+        const int width = hasWorkArea ? (std::min)(preferredWidth, workWidth) : preferredWidth;
+        const int preferredHeight = frame.bottom - frame.top + FluentPx(kFluentTopPadding) +
+            FluentMainCoverWidth(width - frameWidth) + FluentLargePx(kFluentTransportButtonHeight) +
+            FluentPx(kFluentTransportTopMargin) + FluentPx(kFluentTransportBottomMargin) +
+            FluentLargePx(kFluentStatusHeight);
+        const int height = hasWorkArea ? (std::min)(preferredHeight, workHeight) : preferredHeight;
+        SetWindowPos(hDlg, nullptr,
+            work.left + (workWidth - width) / 2,
+            work.top + (workHeight - height) / 2,
+            width, height, SWP_NOZORDER | SWP_NOACTIVATE | (hasWorkArea ? 0 : SWP_NOMOVE));
 
-        InitializeCriticalSection(&g_url_vec_cs);
       
         //для окна сдл
         g_hStatic = GetDlgItem(hDlg, IDC_STATIC_SDL);
         g_hbrBlack = CreateSolidBrush(RGB(0, 0, 0));
-        // Create a font for the buttons
-        hButtonFont = CreateFontW(20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Segoe Fluent Icons");
-        // Create a font for the listbox
-        hListboxFont = CreateFontW(18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        hNowPlayingTitleFont = CreateFontW(19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        //принудительно включаем горизонтальную полосу для IDC_LIST2
-        {
-            HWND hHistory = GetDlgItem(hDlg, IDC_LIST2);
-            if (hHistory) {
-                // Добавим стиль горизонтального скролла, если его нет
-                LONG_PTR style = GetWindowLongPtr(hHistory, GWL_STYLE);
-                if (!(style & WS_HSCROLL)) {
-                    SetWindowLongPtr(hHistory, GWL_STYLE, style | WS_HSCROLL);
-                    SetWindowPos(hHistory, NULL, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-                }
-                                
-                SendMessage(hHistory, LB_SETHORIZONTALEXTENT, (WPARAM)alwaysVisibleExtent, 0);
-                // Явно показать горизонтальную полосу
-                ShowScrollBar(hHistory, SB_HORZ, TRUE);
-                SendMessage(hHistory, WM_SETFONT, (WPARAM)hListboxFont, TRUE);
-
-                const int newItemHeight = 23; // желаемая высота строки в пикселях
-                SendMessageW(hHistory, LB_SETITEMHEIGHT, 0, (LPARAM)newItemHeight);
-            }
+        Gdiplus::GdiplusStartupInput gdiStartup;
+        Gdiplus::GdiplusStartup(&g_fluentGdiToken, &gdiStartup, nullptr);
+        SetWindowSubclass(g_hStatic, FluentSpectrumSubclassProc, 0, 0);
+        const int listFontSize = MulDiv(FluentLargePx(14), 4, 5);
+        hListboxFont = CreateFluentFont(listFontSize);
+        g_hFluentListHeadingFont = CreateFluentFont(listFontSize, FW_SEMIBOLD);
+        g_hFluentHistoryTimeFont = CreateFluentFont(MulDiv(FluentLargePx(12), 4, 5));
+        g_hFluentStationNameFont = CreateFluentFont(FluentPx(12));
+        g_hFluentVolumeFont = CreateFluentFont(FluentPx(13));
+        g_hFluentSmallFont = CreateFluentFont(FluentLargePx(12));
+        g_hCompactTextFont = CreateFluentFont(FluentPx(14));
+        if (const HWND tabs = GetDlgItem(hDlg, IDC_MAIN_LIST_TABS)) {
+            SendMessageW(tabs, WM_SETFONT, reinterpret_cast<WPARAM>(hListboxFont), FALSE);
+            SetWindowSubclass(tabs, FluentListTabsProc, 0, 0);
         }
+        HWND history = GetDlgItem(hDlg, IDC_LIST2);
+        SendMessageW(history, WM_SETFONT, reinterpret_cast<WPARAM>(hListboxFont), FALSE);
+        SendMessageW(history, LB_SETITEMHEIGHT, 0, FluentLargePx(kFluentRowHeight));
+        SetWindowSubclass(history, FluentBufferedListProc, 0, FALSE);
 
         g_hVolumeButton = GetDlgItem(hDlg, IDC_BUTTON_VOLUME);
-        if (g_hVolumeButton) {
-            SetWindowSubclass(g_hVolumeButton, VolumeButtonSubclassProc, 0, 0);
+        SendMessageW(g_hVolumeButton, TBM_SETRANGE, FALSE, MAKELPARAM(0, 100));
+        SendMessageW(g_hVolumeButton, TBM_SETLINESIZE, 0, kFluentVolumeStep);
+        SendMessageW(g_hVolumeButton, TBM_SETPAGESIZE, 0, 10);
+        SetWindowSubclass(g_hVolumeButton, FluentVolumeSubclassProc, 0, 0);
+        for (const int id : { IDC_BUTTON_REV, IDC_BUTTON_PP, IDC_BUTTON_FORV, IDC_BUTTON_PREVIOUS_STATION,
+            IDC_BUTTON_REC, IDC_BUTTON_EQ, IDC_ST_SETTING }) {
+            SetWindowSubclass(GetDlgItem(hDlg, id), FluentTransportSubclassProc, 0, 0);
         }
         g_hNowPlayingBar = GetDlgItem(hDlg, IDC_STATIC_NOW_PLAYING_BAR);
         SetupMainDialogTooltips(hDlg);
@@ -3551,14 +5759,42 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         compactCallbacks.invalidateNormalText = InvalidateCompactModeNormalText;
         compactCallbacks.showContextMenu = ShowCompactContextMenu;
         compactCallbacks.rememberPosition = RememberCompactModePosition;
-        CompactModeConfigure(hDlg, g_hStatic, hListboxFont, hButtonFont, compactCallbacks);
-        CompactModeInstallCoverSubclass(hDlg);
-
-        // Load playlist from file
+        CompactModeConfigure(hDlg, g_hStatic, g_hCompactTextFont, FluentPx(16), compactCallbacks);
+        StationPlaylistCatalog savedCatalog;
+        std::vector<PlaylistItem> legacyStations;
         int selectedIndex = -1;
-        if (!loadPlaylistFromDat(L"app.dat", playlist, selectedIndex)) {
-            // If loading from app.dat fails, load from m3u as a fallback
-            loadPlaylist(L"playlist.m3u", playlist);
+        loadPlaylistFromDat(L"app.dat", legacyStations, selectedIndex, savedCatalog);
+        auto& legacy = g_stationPlaylists[kDefaultStationPlaylist];
+        if (selectedIndex >= 0 && selectedIndex < static_cast<int>(legacyStations.size())) {
+            legacy.selectedUrl = legacyStations[selectedIndex].url;
+            if (!savedCatalog.configured) {
+                g_activeRadio = { kDefaultStationPlaylist, legacy.selectedUrl };
+                g_activeRadioFallback = legacyStations[selectedIndex];
+            }
+        }
+        legacy.stations = std::move(legacyStations);
+        if (!savedCatalog.configured) g_stationPlaylistPaths.emplace_back(kDefaultStationPlaylist);
+        for (auto& saved : savedCatalog.entries) {
+            auto path = NormalizeStationPlaylistPath(saved.path);
+            if (path.empty() || IsRegisteredPlaylist(path)) continue;
+            auto& entry = g_stationPlaylists[path];
+            if (path == kDefaultStationPlaylist && !entry.stations.empty()) {
+                PreserveStationStateByUrl(saved.stations, entry.stations);
+                for (auto& station : saved.stations) {
+                    if (FindStationRow(entry.stations, station.url) < 0) entry.stations.push_back(std::move(station));
+                }
+            }
+            else entry.stations = std::move(saved.stations);
+            entry.selectedUrl = std::move(saved.selectedUrl);
+            g_stationPlaylistPaths.push_back(std::move(path));
+        }
+        const auto activePath = NormalizeStationPlaylistPath(savedCatalog.lastRadioPlaylist);
+        if (IsRegisteredPlaylist(activePath) && !savedCatalog.lastRadioUrl.empty()) {
+            g_activeRadio = { activePath, savedCatalog.lastRadioUrl };
+            const auto& stations = g_stationPlaylists.at(activePath).stations;
+            const int row = FindStationRow(stations, g_activeRadio.url);
+            if (row >= 0) g_activeRadioFallback = stations[row];
+            g_activeRadioFallback.url = g_activeRadio.url;
         }
         CompactModeSetAlwaysOnTop(hDlg, g_compactModeAlwaysOnTop);
         CompactModeSetWithoutSpectrum(hDlg, g_compactModeWithoutSpectrum);
@@ -3572,94 +5808,58 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         }
         ApplyMainDialogLanguage(hDlg);
 
-        if (IsPlaylistOutdatedAgainstM3U(playlist)) {
-            // обновляем данные плейлиста
-            std::vector<PlaylistItem> previousPlaylist = playlist;
-            std::vector<PlaylistItem> m3uPlaylist;
-            loadPlaylist(L"playlist.m3u", m3uPlaylist);
-            PreserveIcyNameDisableFlagsByUrl(previousPlaylist, m3uPlaylist);
-            playlist = std::move(m3uPlaylist);
-            selectedIndex = -1;
-        }
-
-        if (playlist.empty()) {
-         
-			//error loading playlist
-			//show message box with error
-        
-        }
-
-        // Setup ListView
         HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
-        SendMessage(hListView, WM_SETFONT, (WPARAM)hListboxFont, TRUE);
-        MatchPlaylistRowHeightToHistory(hListView, GetDlgItem(hDlg, IDC_LIST2));
-        ListView_SetExtendedListViewStyle(hListView, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
-        // Add columns
-        LVCOLUMN lvc = { 0 };
-        lvc.mask = LVCF_TEXT | LVCF_WIDTH | LVCFMT_LEFT;
-
-        lvc.pszText = (LPWSTR)L"Название станции";
-        lvc.cx = 224;
-        ListView_InsertColumn(hListView, 0, &lvc);
-
-        lvc.pszText = (LPWSTR)L"URL - адрес радио";
-        lvc.cx = 320;
-        ListView_InsertColumn(hListView, 1, &lvc);
-        
-        // Add items from playlist vector
-        LVITEM lvi = { 0 };
-        lvi.mask = LVIF_TEXT;
-
-        for (int i = 0; i < playlist.size(); ++i)
-        {
-            lvi.iItem = i;
-            std::wstring displayName = GetPlaylistDisplayName(i);
-            lvi.pszText = (LPWSTR)displayName.c_str();
-            ListView_InsertItem(hListView, &lvi);
-            ListView_SetItemText(hListView, i, 1, (LPWSTR)playlist[i].url.c_str());
-            ListView_SetColumnWidth(hListView, 1, LVSCW_AUTOSIZE);
-            int cur = ListView_GetColumnWidth(hListView, 1);
-            ListView_SetColumnWidth(hListView, 1, cur + 128);
+        SendMessageW(hListView, WM_SETFONT, reinterpret_cast<WPARAM>(hListboxFont), FALSE);
+        g_hPlaylistRowHeightImageList = ImageList_Create(1, FluentPx(kFluentStationRowHeight) - 1, ILC_COLOR32, 1, 1);
+        if (g_hPlaylistRowHeightImageList) {
+            ListView_SetImageList(hListView, g_hPlaylistRowHeightImageList, LVSIL_SMALL);
         }
-		//ширина колонки с названием станции по содержимому
-        SetStationNameColumnWidth(hListView);
-        FitPlaylistHeightToFiveRows(hDlg, hListView);
-
-        if (selectedIndex != -1) {
-            // Make sure the index is valid
-            if (selectedIndex < ListView_GetItemCount(hListView)) {
-                // Set selection and focus
-                ListView_SetItemState(hListView, selectedIndex, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-                // Optionally, update the global playing index if you auto-play
-                g_currentlyPlayingIndex = selectedIndex;
-                UpdatePlayingIndicator(-1, selectedIndex);
-                ListView_EnsureVisible(hListView, selectedIndex, FALSE);
-            }
+        ListView_SetExtendedListViewStyle(hListView, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        StartCoverArtworkWorkers();
+        SetWindowSubclass(hListView, FluentBufferedListProc, 0, TRUE);
+        LVCOLUMNW column = {};
+        column.mask = LVCF_WIDTH;
+        column.cx = FluentPx(400);
+        ListView_InsertColumn(hListView, 0, &column);
+        const HWND folders = GetDlgItem(hDlg, IDC_FOLDER_LIST);
+        SendMessageW(folders, WM_SETFONT, reinterpret_cast<WPARAM>(hListboxFont), FALSE);
+        SendDlgItemMessageW(hDlg, IDC_FOLDER_LABEL, WM_SETFONT,
+            reinterpret_cast<WPARAM>(g_hFluentListHeadingFont), FALSE);
+        SendDlgItemMessageW(hDlg, IDC_PLAYLIST_LABEL, WM_SETFONT,
+            reinterpret_cast<WPARAM>(g_hFluentListHeadingFont), FALSE);
+        ListView_SetImageList(folders, g_hPlaylistRowHeightImageList, LVSIL_SMALL);
+        ListView_SetExtendedListViewStyle(folders, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
+        ListView_InsertColumn(folders, 0, &column);
+        ListView_SetItemCount(folders, static_cast<int>(g_localFolders.size()));
+        SetWindowSubclass(folders, FluentBufferedListProc, 0, 2);
+        const HWND catalog = GetDlgItem(hDlg, IDC_PLAYLIST_LIST);
+        SendMessageW(catalog, WM_SETFONT, reinterpret_cast<WPARAM>(hListboxFont), FALSE);
+        ListView_SetImageList(catalog, g_hPlaylistRowHeightImageList, LVSIL_SMALL);
+        ListView_SetExtendedListViewStyle(catalog, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
+        ListView_InsertColumn(catalog, 0, &column);
+        ListView_SetItemCount(catalog, static_cast<int>(g_stationPlaylistPaths.size()));
+        SetWindowSubclass(catalog, FluentBufferedListProc, 0, 3);
+        for (const int id : { IDC_FOLDER_ADD, IDC_FOLDER_BACK, IDC_FOLDER_REFRESH,
+            IDC_PLAYLIST_ADD, IDC_PLAYLIST_BACK, IDC_PLAYLIST_REFRESH }) {
+            SetWindowSubclass(GetDlgItem(hDlg, id), FluentTransportSubclassProc, 0, 0);
         }
-        // Если нет названия станции или название станции = url,
-        // пытаемся получить имя по url уже после того, как ListView полностью создан.
-        StartPlaylistNameResolveThread();
+        FillListViewFromPlaylist(hListView);
+        LayoutFluentMainWindow(hDlg);
+        ShowSelectedMainList(hDlg);
+        ApplyFluentPalette(hDlg);
+        InvalidateVolumeButton();
 
-        RECT rc;
-        GetWindowRect(hDlg, &rc);
-        int winW = rc.right - rc.left;
-        int winH = rc.bottom - rc.top;
+        if ((g_activeRadio.url.empty() || !ShowCachedStationArtwork(hDlg, g_activeRadio.url)) &&
+            !ShowMainArtwork(hDlg, kCurrentTrackCoverFile)) {
+            InvalidateRect(GetDlgItem(hDlg, IDC_STATIC_IMG), nullptr, FALSE);
+        }
 
-        // рабочая область экрана (исключая панель задач)
-        RECT work;
-        SystemParametersInfo(SPI_GETWORKAREA, 0, &work, 0);
-        int screenW = work.right - work.left;
-        int screenH = work.bottom - work.top;
-
-        int x = work.left + (screenW - winW) / 2;
-        int y = work.top + (screenH - winH) / 2;
-
-        SetWindowPos(hDlg, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-        
-        SetTimer(hDlg, ID_TIMER_IMAGE_URL, 1000, NULL);
-
-		//загрузка и отображение изображения в отдельном потоке
-        g_stopImageThread = false;
+        const auto openPath = NormalizeStationPlaylistPath(savedCatalog.lastOpened);
+        if (IsRegisteredPlaylist(openPath)) {
+            g_lastStationPlaylist = openPath;
+            OpenStationPlaylist(hDlg, openPath);
+            g_restoreStationPlaylistPath = openPath;
+        }
 
         return (INT_PTR)TRUE;
     }
@@ -3742,6 +5942,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
+            RequestStationThumbnails(nullptr);
             if (!CompactModeIsActive() && IsWindow(hDlg)) {
                 SetWindowPos(hDlg, HWND_NOTOPMOST, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -3783,6 +5984,44 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         CompactModeEndDrag(hDlg);
         break;
 
+    case WM_HSCROLL:
+        if (g_hVolumeButton && reinterpret_cast<HWND>(lParam) == g_hVolumeButton) {
+            ApplyFluentVolume();
+            return TRUE;
+        }
+        break;
+    case WM_THEMECHANGED:
+    case WM_SETTINGCHANGE:
+        if (g_hFluentPaper) {
+            const COLORREF oldPaper = g_fluent.paper;
+            const COLORREF oldAccent = g_fluent.accent;
+            ApplyFluentPalette(hDlg);
+            if (oldPaper != g_fluent.paper || oldAccent != g_fluent.accent) {
+                g_coverLabelsTexture.reset();
+                if (!CompactModeIsActive() && IsWindowVisible(hDlg) && !IsIconic(hDlg)) {
+                    redrawCoverImage(hDlg);
+                }
+            }
+        }
+        break;
+    case WM_ERASEBKGND:
+        if (!CompactModeIsActive() && g_hFluentPaper) return TRUE;
+        break;
+    case WM_CTLCOLORBTN:
+    {
+        DWORD_PTR data = 0;
+        if (GetWindowSubclass(reinterpret_cast<HWND>(lParam), FluentTransportSubclassProc, 0, &data)) {
+            return reinterpret_cast<INT_PTR>(GetStockObject(NULL_BRUSH));
+        }
+        break;
+    }
+    case WM_CTLCOLORLISTBOX:
+        if (GetDlgCtrlID(reinterpret_cast<HWND>(lParam)) == IDC_LIST2 && g_hFluentPaper) {
+            SetBkColor(reinterpret_cast<HDC>(wParam), g_fluent.paper);
+            SetTextColor(reinterpret_cast<HDC>(wParam), g_fluent.ink);
+            return reinterpret_cast<INT_PTR>(g_hFluentPaper);
+        }
+        break;
     case WM_CTLCOLORSTATIC:
     {
         HDC hdc = (HDC)wParam;
@@ -3792,6 +6031,10 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
 
         if (hwndCtl == g_hStatic) {
             return (INT_PTR)g_hbrBlack; // кисть для фона для sdl2 окна спектра
+        }
+        if (hwndCtl == GetDlgItem(hDlg, IDC_FOLDER_LABEL) || hwndCtl == GetDlgItem(hDlg, IDC_PLAYLIST_LABEL)) {
+            SetTextColor(hdc, g_fluent.ink);
+            return reinterpret_cast<INT_PTR>(g_hFluentPaper);
         }
 
         break;
@@ -3826,22 +6069,10 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             KillTimer(hDlg, 2); // одноразовый
         }
 
-        if (wParam == ID_TIMER_IMAGE_URL)
-        {
-            if (!g_bIsImageUrlThreadRunning && !vec_url.empty())
-            {
-                if (g_imageUrlThread.joinable()) {
-                    g_imageUrlThread.join();
-                }
-                // находится в cover_art.cpp
-                g_imageUrlThread = std::thread(GetImageUrlThread);
-                //g_imageUrlThread.detach();
-            }
-        }
-        else if (wParam == ID_TIMER_METADATA)
+        if (wParam == ID_TIMER_METADATA)
         {
             // таймер метаданных
-            update_stream_metadata();
+            if (!g_localMode && !g_quit_flag.load()) update_stream_metadata();
         }
         break;
     }
@@ -3878,57 +6109,179 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateVolumeButton();
         return 0;
     }
+    case WM_APP_STATION_PLAYLIST_LOADED:
+    {
+        std::vector<PlaylistLoadResult> results;
+        {
+            std::lock_guard lock(g_stationPlaylistLoadMutex);
+            results.swap(g_stationPlaylistLoadResults);
+        }
+        for (auto& result : results) {
+            auto* entry = FindRadioPlaylist(result.path);
+            if (!entry || entry->revision != result.revision) continue;
+            entry->loading = false;
+            entry->unavailable = !result.readable;
+            const bool viewed = SameLocalPath(g_openStationPlaylist, result.path);
+            const bool restoring = viewed && SameLocalPath(g_restoreStationPlaylistPath, result.path);
+            if (restoring) g_restoreStationPlaylistPath.clear();
+            if (result.readable) {
+                PreserveStationStateByUrl(entry->stations, result.stations);
+                if (SameLocalPath(g_activeRadio.playlistPath, result.path)) {
+                    if (const auto* station = ActiveStation()) g_activeRadioFallback = *station;
+                    if (!entry->loaded && FindStationRow(result.stations, g_activeRadio.url) < 0) {
+                        g_activeRadio = {};
+                        g_activeRadioFallback = {};
+                    }
+                }
+                entry->stations = std::move(result.stations);
+                entry->version = result.version;
+                entry->text = std::move(result.text);
+                entry->loaded = true;
+                if (entry->text.editable) QueuePlaylistNameResolution(result.path, *entry);
+            }
+            if (viewed) {
+                if (result.readable) g_lastStationPlaylist = result.path;
+                if (restoring && !result.readable) {
+                    OpenStationPlaylist(hDlg, {});
+                }
+                else {
+                    ShowSelectedMainList(hDlg);
+                    if (result.readable) RebuildViewedStationList(hDlg);
+                    else InvalidateRect(GetDlgItem(hDlg, IDC_LIST_URL), nullptr, FALSE);
+                }
+            }
+            InvalidateRect(GetDlgItem(hDlg, IDC_PLAYLIST_LIST), nullptr, FALSE);
+            if (SameLocalPath(g_activeRadio.playlistPath, result.path)) InvalidateNowPlayingBar(hDlg);
+        }
+        return TRUE;
+    }
     case WM_APP_PLAYLIST_NAME_RESOLVED:
     {
         std::unique_ptr<PlaylistNameResolvedPayload> payload(reinterpret_cast<PlaylistNameResolvedPayload*>(lParam));
-        if (!payload) {
-            return 0;
-        }
-        if (payload->generation != g_playlistNameResolveGeneration.load()) {
-            return 0;
-        }
-        if (payload->index < 0 || payload->index >= static_cast<int>(playlist.size())) {
-            return 0;
-        }
-        if (playlist[payload->index].url != payload->url) {
-            return 0;
-        }
-        if (!playlist[payload->index].name.empty() && playlist[payload->index].name != playlist[payload->index].url) {
-            return 0;
-        }
+        if (!payload || !IsRegisteredPlaylist(payload->path)) return 0;
+        auto* entry = FindRadioPlaylist(payload->path);
+        if (!entry || !entry->loaded || entry->revision != payload->revision || entry->loading) return 0;
+        const int row = FindStationRow(entry->stations, payload->url);
+        if (row < 0) return 0;
+        auto& station = entry->stations[row];
+        if (!station.name.empty() && station.name != station.url) return 0;
 
-        PlaylistItem oldItem = playlist[payload->index];
-        playlist[payload->index].name = payload->name;
-
-        if (!SavePlaylistToM3U(L"playlist.m3u", playlist)) {
-            playlist[payload->index] = std::move(oldItem);
+        auto oldName = std::exchange(station.name, std::move(payload->name));
+        if (!SavePlaylistToM3U(payload->path, entry->stations)) {
+            station.name = std::move(oldName);
             return 0;
         }
-        savePlaylistToDat(L"app.dat", playlist, g_currentlyPlayingIndex);
-
-        HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
-        if (!hListView) {
-            return 0;
+        SaveAppSettings();
+        if (SameLocalPath(payload->path, g_openStationPlaylist)) {
+            const HWND list = GetDlgItem(hDlg, IDC_LIST_URL);
+            ListView_SetItemText(list, row, 0, const_cast<LPWSTR>(station.name.c_str()));
+            InvalidateStationRow(list, row);
         }
-
-        std::wstring displayName = GetPlaylistDisplayName(payload->index);
-        if (payload->index == g_currentlyPlayingIndex) {
-            wchar_t currentText[256] = { 0 };
-            ListView_GetItemText(hListView, payload->index, 0, currentText, _countof(currentText));
-            if (std::wstring(currentText).rfind(kPlaylistPlayingIcon, 0) == 0) {
-                displayName = kPlaylistPlayingIcon + displayName;
+        InvalidateNowPlayingBar(hDlg);
+        return 0;
+    }
+    case WM_APP_LOCAL_LIBRARY:
+    {
+        const HWND list = GetDlgItem(hDlg, IDC_FOLDER_LIST);
+        for (auto& update : TakeLocalLibraryUpdates()) {
+            if (update.revision != g_localFolderRevision || g_openLocalFolder.empty()) continue;
+            if (update.kind == LocalLibraryUpdate::Kind::Scan) {
+                g_localFolderLoading = false;
+                const bool restoring = g_localFolderRestore == LocalFolderRestore::Loading;
+                g_localFolderRestore = LocalFolderRestore::Done;
+                if (!update.accessible && restoring) {
+                    SetLocalFolderView(hDlg, {});
+                    continue;
+                }
+                if (update.accessible && update.path.size() <= kLocalMaxPathChars) {
+                    g_lastLocalFolder = update.path;
+                }
+                auto& unavailable = g_unavailableLocalFolders;
+                unavailable.erase(std::remove_if(unavailable.begin(), unavailable.end(),
+                    [&](const auto& path) { return SameLocalPath(path, update.path); }), unavailable.end());
+                if (!update.accessible) unavailable.push_back(update.path);
+                g_localRows.reserve(update.folders.size() + update.files.size());
+                g_localRowByPath.reserve(update.files.size());
+                int subfolderToSelect = -1;
+                for (auto& path : update.folders) {
+                    if (!g_localSubfolderToSelect.empty() && SameLocalPath(path, g_localSubfolderToSelect)) {
+                        subfolderToSelect = static_cast<int>(g_localRows.size());
+                    }
+                    auto name = std::filesystem::path(path).filename().wstring();
+                    g_localRows.push_back({ std::move(path), std::move(name), true });
+                }
+                g_localSubfolderToSelect.clear();
+                for (auto& path : update.files) {
+                    g_localRowByPath.emplace(path, g_localRows.size());
+                    auto stem = std::filesystem::path(path).stem().wstring();
+                    g_localRows.push_back({ std::move(path), std::move(stem) });
+                }
+                ListView_SetItemCount(list, static_cast<int>(g_localRows.size()));
+                if (subfolderToSelect >= 0) SelectLocalBrowseRow(list, subfolderToSelect);
+                InvalidateRect(list, nullptr, FALSE);
+            }
+            else if (const auto row = g_localRowByPath.find(update.path); row != g_localRowByPath.end()) {
+                if (g_localRows[row->second].probed) continue;
+                StoreLocalTrackRowInfo(list, row->second, std::move(update.info));
             }
         }
-
-        ListView_SetItemText(hListView, payload->index, 0, const_cast<LPWSTR>(displayName.c_str()));
-        // После обновления текста подстроим ширину колонки
-        SetStationNameColumnWidth(hListView);
-        return 0;
+        return TRUE;
+    }
+    case WM_APP_LOCAL_PLAYBACK:
+    {
+        using Kind = LocalPlaybackUpdate::Kind;
+        for (auto& update : TakeLocalPlaybackUpdates()) {
+            if (!g_localMode || !g_localInProgress || update.generation != g_localGeneration ||
+                update.generation != g_playbackGeneration.load()) continue;
+            if (update.kind == Kind::Ready) {
+                g_localNowPlaying = std::move(update.info);
+                g_localTrackInfoReady = true;
+                g_nowPlayingStatus.clear();
+                // Draw the new caption and cover together, with no placeholder between images.
+                InvalidateNowPlayingBar(hDlg, false);
+                const bool hasArtwork = !g_localNowPlaying.artwork.empty();
+                const bool loaded = (hasArtwork || !CompactModeIsActive()) && ShowMainArtwork(hDlg, nullptr,
+                    hasArtwork ? CoverArtworkKind::TrackCover : CoverArtworkKind::LocalPlaceholder,
+                    false, hasArtwork ? &g_localNowPlaying.artwork : nullptr);
+                g_localNowPlaying.artwork = {};
+                if (!hasArtwork && !loaded) ClearCoverArtwork();
+                if (!loaded && !CompactModeIsActive()) {
+                    if (getCoverRendererWindow()) {
+                        if (IsWindowVisible(hDlg) && !IsIconic(hDlg)) redrawCoverImage(hDlg);
+                    }
+                    else {
+                        const HWND cover = GetDlgItem(hDlg, IDC_STATIC_IMG);
+                        ShowWindow(cover, SW_SHOWNA);
+                        InvalidateRect(cover, nullptr, FALSE);
+                    }
+                }
+            }
+            else if (update.kind == Kind::Position) {
+                g_localElapsedSeconds = update.seconds;
+                InvalidateNowPlayingBar(hDlg);
+            }
+            else if (g_localAutoAdvance && g_localQueue.CanStep(1) &&
+                (update.kind == Kind::End || (update.kind == Kind::FileError && g_localAdvanceOnError))) {
+                StepLocalTrack(hDlg, 1, true);
+            }
+            else {
+                g_localInProgress = g_localAutoAdvance = false;
+                QueuePlaybackRequest({});
+                g_nowPlayingStatus = update.kind == Kind::OutputError ?
+                    TrString("status.audio_output_init_error", L"Ошибка аудиовывода") :
+                    update.kind == Kind::FileError ? TrString("folders.file_error", L"Не удалось воспроизвести файл") :
+                    TrString("status.stopped", L"Остановлено");
+                UpdatePlayPauseButtonIcon(hDlg);
+                InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
+                InvalidateNowPlayingBar(hDlg);
+            }
+        }
+        return TRUE;
     }
     case WM_APP_STATION_NAME_FROM_ICY:
     {
         std::unique_ptr<StationNameFromIcyPayload> payload(reinterpret_cast<StationNameFromIcyPayload*>(lParam));
-        if (!payload) {
+        if (!payload || g_localMode) {
             return 0;
         }
         if (!g_enableIcyStationNameUpdates) {
@@ -3937,12 +6290,10 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         if (payload->generation != g_playbackGeneration.load()) {
             return 0;
         }
-        const int index = g_currentlyPlayingIndex;
-        if (index < 0 || index >= static_cast<int>(playlist.size())) {
-            return 0;
-        }
-        if (playlist[index].disable_name_icy) {
-            playlist[index].name_icy.clear();
+        auto* station = ActiveStation();
+        if (!station || g_localMode) return 0;
+        if (station->disable_name_icy) {
+            station->name_icy.clear();
             return 0;
         }
         std::wstring stationName = TrimWide(payload->name);
@@ -3957,38 +6308,110 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
-        if (playlist[index].name_icy == stationName) {
+        if (station->name_icy == stationName) {
             return 0;
         }
 
-        playlist[index].name_icy = stationName;
+        station->name_icy = stationName;
 
         HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
         if (!hListView) {
             return 0;
         }
 
-        std::wstring displayName = kPlaylistPlayingIcon + stationName;
-        ListView_SetItemText(hListView, index, 0, const_cast<LPWSTR>(displayName.c_str()));
-        SetStationNameColumnWidth(hListView);
         InvalidateNowPlayingBar(hDlg);
+        return 0;
+    }
+    case WM_APP_STATION_ARTWORK_DUE:
+    {
+        std::unique_ptr<std::wstring> sourceUrl(reinterpret_cast<std::wstring*>(lParam));
+        const auto generation = static_cast<unsigned long>(wParam);
+        const auto* station = ActiveStation();
+        if (!sourceUrl || g_localMode || generation != g_playbackGeneration.load() || !running.load() ||
+            g_trackMetadataGeneration == generation || g_stationArtworkGeneration == generation ||
+            !station || g_activeRadio.url != *sourceUrl) {
+            return 0;
+        }
+
+        const std::wstring name = TrimWide(GetPlaylistDisplayName(*station));
+        if (!name.empty() && name != *sourceUrl && name.find(L"://") == std::wstring::npos) {
+            g_stationArtworkGeneration = generation;
+            InvalidateStationRow(GetDlgItem(hDlg, IDC_LIST_URL), ViewedPlayingRow());
+            if (g_displayedStationArtworkUrl != *sourceUrl && !ShowCachedStationArtwork(hDlg, *sourceUrl)) {
+                QueueStationArtworkSearch(name, *sourceUrl, generation);
+            }
+        }
         return 0;
     }
     case WM_APP_METADATA_UPDATED:
     {
-        std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
-        if (!text) {
+        std::unique_ptr<TrackMetadataPayload> metadata(reinterpret_cast<TrackMetadataPayload*>(lParam));
+        if (!metadata || g_localMode || wParam != g_playbackGeneration.load()) {
             return 0;
         }
 
-        g_nowPlayingTitle = *text;
-        InvalidateNowPlayingBar(hDlg);
+        if (!metadata->stationUrl.empty() && g_activeRadio.url != metadata->stationUrl) return 0;
+        if (auto* station = ActiveStation(); station && !metadata->stationUrl.empty() && !metadata->track.title.empty() &&
+            (station->lastTrack.title != metadata->track.title || station->lastTrack.artist != metadata->track.artist)) {
+            station->lastTrack = metadata->track;
+            InvalidateStationRow(GetDlgItem(hDlg, IDC_LIST_URL), ViewedPlayingRow());
+        }
+
+        const bool titleChanged = g_nowPlayingTitle != metadata->text;
+        g_nowPlayingTitle = metadata->text;
+        const auto generation = static_cast<unsigned long>(wParam);
+        if (g_trackMetadataGeneration != generation &&
+            (!TrimWide(metadata->track.artist).empty() || !TrimWide(metadata->track.title).empty())) {
+            g_trackMetadataGeneration = generation;
+            if (g_stationArtworkGeneration == generation) {
+                InvalidateStationRow(GetDlgItem(hDlg, IDC_LIST_URL), ViewedPlayingRow());
+            }
+        }
+        if (g_stationArtworkGeneration != generation || g_trackMetadataGeneration == generation) {
+            QueueCoverLookup(g_nowPlayingTitle, metadata->stationUrl, generation);
+        }
+        if (running.load() && g_rec_semafor.load() && g_trackMetadataGeneration == generation) {
+            if (!g_activeRadio.url.empty()) {
+                UpdateRecordingTrack(wstring_to_utf8(TrimWide(g_nowPlayingTitle)),
+                    wstring_to_utf8(g_activeRadio.url), generation);
+            }
+        }
+        if (HWND history = GetDlgItem(hDlg, IDC_LIST2); history && metadata->appendHistory && !metadata->text.empty()) {
+            // WM_SETREDRAW(TRUE) can reveal a hidden control; leave inactive tabs alone.
+            const bool visible = IsWindowVisible(history) != FALSE;
+            if (visible) SendMessageW(history, WM_SETREDRAW, FALSE, 0);
+            const LRESULT previousSelection = SendMessageW(history, LB_GETCURSEL, 0, 0);
+            const auto row = SendMessageW(history, LB_INSERTSTRING, 0, reinterpret_cast<LPARAM>(metadata->text.c_str()));
+            if (row == 0) {
+                FluentHistoryEntry entry = { std::move(metadata->text), {} };
+                SYSTEMTIME now = {};
+                GetLocalTime(&now);
+                swprintf_s(entry.time, L"%02u:%02u", static_cast<unsigned>(now.wHour), static_cast<unsigned>(now.wMinute));
+                g_fluentHistory.insert(g_fluentHistory.begin(), std::move(entry));
+                if (g_fluentHistory.size() > 100) {
+                    SendMessageW(history, LB_DELETESTRING, 100, 0);
+                    g_fluentHistory.pop_back();
+                }
+                const LRESULT selection = previousSelection >= 0 &&
+                    previousSelection + 1 < static_cast<LRESULT>(g_fluentHistory.size())
+                    ? previousSelection + 1 : LB_ERR;
+                if (SendMessageW(history, LB_GETCURSEL, 0, 0) != selection) {
+                    SendMessageW(history, LB_SETCURSEL, static_cast<WPARAM>(selection), 0);
+                }
+                SendMessageW(history, LB_SETTOPINDEX, 0, 0);
+            }
+            if (visible) {
+                SendMessageW(history, WM_SETREDRAW, TRUE, 0);
+                RedrawWindow(history, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOERASE);
+            }
+        }
+        if (titleChanged) InvalidateNowPlayingBar(hDlg);
         return 0;
     }
     case WM_APP_FFMPEG_STATUS:
     {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
-        if (!text) {
+        if (!text || g_localMode) {
             return 0;
         }
 
@@ -3999,7 +6422,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
     case WM_APP_STREAM_INFO:
     {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
-        if (!text) {
+        if (!text || g_localMode) {
             return 0;
         }
 
@@ -4031,7 +6454,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
     case WM_APP_LUFS_NORMALIZER_STATUS:
     {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
-        if (!text) {
+        if (!text || !g_enableLufsGainNormalizer || wParam != g_playbackGeneration.load()) {
             return 0;
         }
 
@@ -4041,6 +6464,10 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
     }
     case WM_COMMAND:
     {
+        if (LOWORD(wParam) == IDC_STATIC_IMG && HIWORD(wParam) == STN_DBLCLK) {
+            CompactModeEnter(hDlg);
+            return TRUE;
+        }
         switch (LOWORD(wParam))
         {
         case IDOK:
@@ -4070,49 +6497,6 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             CompactModeExit(hDlg);
             return (INT_PTR)TRUE;
 
-        case ID_LISTBOX_COPY:
-        {
-            HWND hList = GetDlgItem(hDlg, IDC_LIST2);
-            int idx = (int)SendMessage(hList, LB_GETCURSEL, 0, 0);
-
-            if (idx == LB_ERR || idx < 0 || idx >= (int)track_history.size()) {
-                return (INT_PTR)TRUE;
-            }
-
-            const std::string& s = track_history[idx];
-            std::wstring w = utf8_to_wstring(s);
-
-            if (idx != LB_ERR)
-            {
-                if (w.size() > 0)
-                {
-                    if (OpenClipboard(hDlg))
-                    {
-                        EmptyClipboard();
-                        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
-                        if (hg)
-                        {
-                            LPWSTR lptstr = (LPWSTR)GlobalLock(hg);
-                            if (lptstr)
-                            {
-                                memcpy(lptstr, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
-                                GlobalUnlock(hg);
-                                if (!SetClipboardData(CF_UNICODETEXT, hg))
-                                {
-                                    GlobalFree(hg);
-                                }
-                            }
-                            else
-                            {
-                                GlobalFree(hg);
-                            }
-                        }
-                        CloseClipboard();
-                    }
-                }
-            }
-            return (INT_PTR)TRUE;
-        }
         case IDC_ST_SETTING:
         {
             RestoreNormalWindowForMenuCommand(hDlg);
@@ -4120,6 +6504,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
                 MAKEINTRESOURCE(IDD_DIALOG_SETTING),
                 hDlg,
                 SettingsDialogProc);
+            UpdateLocalPlaybackEffects();
 
             return (INT_PTR)TRUE;
         }
@@ -4130,24 +6515,21 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         }
         case IDC_BUTTON_REC:
         {
-            if (running.load()) {
-
+            if (!g_localMode && running.load()) {
                 if (g_rec_semafor.load()) {
-                    //StopRecording;
-                    g_rec_semafor.store(false);
-                }
-                else {
-                    // StartRecording;
-                    g_rec_semafor.store(true);
-                }
-
-                if (g_is_recording.load()) {
-                    // находится в file_recording.cpp
                     StopRecording();
                 }
-                if (g_rec_semafor.load()) {
-                    // находится в file_recording.cpp
-                    StartRecording();
+                else {
+                    const auto generation = g_playbackGeneration.load();
+                    const std::string track = g_trackMetadataGeneration == generation ?
+                        wstring_to_utf8(TrimWide(g_nowPlayingTitle)) : std::string{};
+                    if (const auto* station = ActiveStation()) {
+                        StartRecording(track, GetRecordingStationName(*station),
+                            wstring_to_utf8(g_activeRadio.url), generation);
+                    }
+                }
+                if (const HWND hRec = GetDlgItem(hDlg, IDC_BUTTON_REC)) {
+                    InvalidateRect(hRec, nullptr, FALSE);
                 }
             }
 
@@ -4155,54 +6537,61 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         }
         case IDC_BUTTON_PP:
         {
-            if (running.load()) {
-                if (g_is_recording.load())
-                {
-                    g_rec_semafor.store(false);
-                    // находится в file_recording.cpp
-                    StopRecording();
-
-                    HWND hRec = GetDlgItem(hDlg, IDC_BUTTON_REC);
-                    if (hRec) {
-                        InvalidateRect(hRec, NULL, TRUE);
-                        UpdateWindow(hRec);
-                    }
+            if (g_localMode && g_localInProgress) {
+                g_localInProgress = g_localAutoAdvance = false;
+                g_nowPlayingStatus = TrString("status.stopped", L"Остановлено");
+                QueuePlaybackRequest({});
+                UpdatePlayPauseButtonIcon(hDlg);
+                InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
+                InvalidateNowPlayingBar(hDlg);
+            }
+            else if (running.load()) {
+                StopRecording();
+                if (HWND hRec = GetDlgItem(hDlg, IDC_BUTTON_REC)) {
+                    InvalidateRect(hRec, nullptr, FALSE);
                 }
 
-                StopPlayback();
+                StopPlaybackAsync();
+            }
+            else if (!CompactModeIsActive() && TabCtrl_GetCurSel(GetDlgItem(hDlg, IDC_MAIN_LIST_TABS)) == 2) {
+                if (!g_openLocalFolder.empty()) {
+                    const int row = ListView_GetNextItem(GetDlgItem(hDlg, IDC_FOLDER_LIST), -1, LVNI_SELECTED);
+                    if (row >= 0) StartLocalRow(hDlg, row);
+                    else StartQueuedLocalTrack(hDlg, false);
+                }
+            }
+            else if (g_localMode) {
+                StartQueuedLocalTrack(hDlg, false);
             }
             else {
-                       
-                if (g_currentlyPlayingIndex != -1) {
-                    PlayAtIndex(g_currentlyPlayingIndex);
+                if (!g_activeRadio.url.empty() && (g_openStationPlaylist.empty() || CompactModeIsActive() ||
+                        SameLocalPath(g_activeRadio.playlistPath, g_openStationPlaylist))) {
+                    PlayRadioStation(g_activeRadio);
                 }
                 else {
-                    PlayAtIndex(0);
+                    const HWND list = GetDlgItem(hDlg, IDC_LIST_URL);
+                    const int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+                    PlayAtIndex(row < 0 ? 0 : row);
                 }
             }
             return (INT_PTR)TRUE;
         }
         case IDC_BUTTON_REV:
-        {
-            HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
-            int count = ListView_GetItemCount(hListView);
-            if (count > 0) {
-                int current = (g_currentlyPlayingIndex == -1) ? 0 : g_currentlyPlayingIndex;
-                int prev = (current - 1 + count) % count;
-                PlayAtIndex(prev);
-
-            }
-            return (INT_PTR)TRUE;
-        }
         case IDC_BUTTON_FORV:
         {
-            HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
-            int count = ListView_GetItemCount(hListView);
-            if (count > 0) {
-                int current = (g_currentlyPlayingIndex == -1) ? 0 : g_currentlyPlayingIndex;
-                int next = (current + 1) % count;
-                PlayAtIndex(next);
-
+            const int direction = LOWORD(wParam) == IDC_BUTTON_REV ? -1 : 1;
+            if (g_localMode) {
+                StepLocalTrack(hDlg, direction);
+                return TRUE;
+            }
+            const auto* active = FindRadioPlaylist(g_activeRadio.playlistPath);
+            const auto& path = active && active->loaded && !g_activeRadio.url.empty()
+                ? g_activeRadio.playlistPath : g_openStationPlaylist;
+            if (const auto* entry = FindRadioPlaylist(path); entry && entry->loaded && !entry->stations.empty()) {
+                const int count = static_cast<int>(entry->stations.size());
+                const int current = FindStationRow(entry->stations, g_activeRadio.url, g_activeRadio.rowHint);
+                const int row = current < 0 ? (direction < 0 ? count - 1 : 0) : (current + direction + count) % count;
+                PlayRadioStation({ path, entry->stations[row].url, row });
             }
 
             return (INT_PTR)TRUE;
@@ -4210,18 +6599,43 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         case IDC_BUTTON_COMPACT_PREVIOUS:
         case IDC_BUTTON_PREVIOUS_STATION:
         {
-            if (g_previousStationIndex >= 0 &&
-                g_previousStationIndex < static_cast<int>(playlist.size()) &&
-                g_previousStationIndex != g_currentlyPlayingIndex) {
-                PlayAtIndex(g_previousStationIndex);
+            if (g_localMode) {
+                StepLocalTrack(hDlg, -1);
+                return TRUE;
             }
+            if (!g_previousRadio.url.empty()) PlayRadioStation(g_previousRadio);
             return (INT_PTR)TRUE;
         }
         case IDC_BUTTON_RELOAD_M3U:
+        case IDC_PLAYLIST_REFRESH:
         {
             ReloadPlaylistFromM3U();
             return (INT_PTR)TRUE;
         }
+        case IDC_PLAYLIST_ADD:
+            ChooseStationPlaylist(hDlg);
+            return TRUE;
+        case IDC_PLAYLIST_BACK:
+            OpenStationPlaylist(hDlg, {});
+            return TRUE;
+        case IDC_FOLDER_ADD:
+            ChooseLocalFolder(hDlg);
+            return TRUE;
+        case IDC_FOLDER_BACK:
+            if (!g_openLocalFolder.empty()) {
+                if (SameLocalPath(g_openLocalFolder, g_localFolderSelection)) {
+                    SetLocalFolderView(hDlg, {});
+                }
+                else {
+                    SetLocalFolderView(hDlg, std::filesystem::path(g_openLocalFolder).parent_path().wstring(),
+                        g_openLocalFolder);
+                }
+            }
+            SetFocus(GetDlgItem(hDlg, IDC_FOLDER_LIST));
+            return TRUE;
+        case IDC_FOLDER_REFRESH:
+            if (!g_openLocalFolder.empty()) SetLocalFolderView(hDlg, g_openLocalFolder);
+            return TRUE;
         case ID_LIST_URL_ADD_STATION:
         {
             AddStationToPlaylist(hDlg);
@@ -4270,42 +6684,48 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         break;
 
     case WM_APP_COVER_DOWNLOADED: {
-
-        bool coverReady = false;
-        const bool compactActive = CompactModeIsActive();
-        if (initCoverRenderer(hDlg)) {
-            CompactModeInstallCoverSubclass(hDlg);
-            if (compactActive) {
-                if (HWND hCover = getCoverRendererWindow()) {
-                    ShowWindow(hCover, SW_HIDE);
-                }
-            }
-            if (reloadCoverTexture()) {
-                if (compactActive) {
-                    coverReady = true;
-                }
-                else if (!redrawCoverImage(hDlg)) {
-					//LogToUI("Failed to redraw cover image after download");
-                }
-                else {
-                    coverReady = true;
-                }
-            }
-            else {
-				//LogToUI("Failed to reload cover texture after download");
+        if (g_localMode || wParam != g_playbackGeneration.load()) return TRUE;
+        if (lParam != 0) {
+            if (running.load() && g_stationArtworkGeneration == wParam && g_trackMetadataGeneration != wParam &&
+                !g_activeRadio.url.empty()) {
+                ShowCachedStationArtwork(hDlg, g_activeRadio.url);
             }
         }
-        else {
-
-			//LogToUI("Failed to init cover renderer after download");
+        else if (ShowMainArtwork(hDlg, kCurrentTrackCoverFile, CoverArtworkKind::TrackCover, true)) {
+            g_displayedStationArtworkUrl.clear();
         }
-
-        if (coverReady) {
-            ShowTrackToastIfNeeded(hDlg);
-        }
-  
+        return TRUE;
     }
-    break;
+    case WM_APP_STATION_THUMBNAIL:
+    {
+        const HWND list = GetDlgItem(hDlg, IDC_LIST_URL);
+        const auto& playlist = ViewedStations();
+        for (auto& result : TakeStationThumbnailResults()) {
+            const auto& request = result.request;
+            auto& cache = StationThumbnailCache(request.kind);
+            auto& entry = cache[request.source];
+            if (result.pixels.empty()) {
+                if (entry.pixels.empty() && result.retryable) {
+                    entry.retryAfter = GetTickCount64() + kStationLogoRetryDelayMs;
+                }
+                continue;
+            }
+            // A delayed disk read must not overwrite a newer image from the lookup worker.
+            if (entry.freshPlaybackArtwork && !result.freshPlaybackArtwork) continue;
+            entry.retryAfter = 0;
+            entry.freshPlaybackArtwork = result.freshPlaybackArtwork;
+            if (entry.pixels == result.pixels) continue;
+            entry.pixels = std::move(result.pixels);
+            for (int i = 0; i < static_cast<int>(playlist.size()); ++i) {
+                if ((request.kind == StationThumbnailKind::ConfiguredLogo ? playlist[i].logo : playlist[i].url) ==
+                    request.source) {
+                    InvalidateStationRow(list, i);
+                }
+            }
+        }
+        RequestStationThumbnails(list);
+        return TRUE;
+    }
     case WM_APP_UPDATE_ICON:
     {
         UpdatePlayPauseButtonIcon(hDlg);
@@ -4316,6 +6736,52 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         HWND hwndCtrl = (HWND)wParam;
         HWND hList = GetDlgItem(hDlg, IDC_LIST2);
         HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
+        if (hwndCtrl == GetDlgItem(hDlg, IDC_PLAYLIST_LIST)) {
+            constexpr UINT add = 1, remove = 2;
+            POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            int row = -1;
+            if (point.x == -1 && point.y == -1) {
+                RECT bounds{};
+                GetWindowRect(hwndCtrl, &bounds);
+                point = { bounds.left + FluentPx(16), bounds.top + FluentPx(16) };
+                row = ListView_GetNextItem(hwndCtrl, -1, LVNI_SELECTED);
+            }
+            else {
+                LVHITTESTINFO hit{};
+                hit.pt = point;
+                ScreenToClient(hwndCtrl, &hit.pt);
+                row = ListView_HitTest(hwndCtrl, &hit);
+            }
+            const HMENU menu = CreatePopupMenu();
+            if (!menu) return TRUE;
+            AppendMenuW(menu, MF_STRING, add, Tr("playlists.add", L"Добавить плейлист"));
+            const HBITMAP addIcon = CreateMenuGlyphBitmap(hDlg, L"\uE710");
+            SetMenuItemBitmapByCommand(menu, add, addIcon);
+            HBITMAP removeIcon = nullptr;
+            if (row >= 0 && row < static_cast<int>(g_stationPlaylistPaths.size())) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, remove, Tr("folders.remove", L"Убрать из списка"));
+                removeIcon = CreateMenuGlyphBitmap(hDlg, L"\uE74D");
+                SetMenuItemBitmapByCommand(menu, remove, removeIcon);
+            }
+            const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hDlg, nullptr);
+            DestroyMenu(menu);
+            if (addIcon) DeleteObject(addIcon);
+            if (removeIcon) DeleteObject(removeIcon);
+            if (command == add) ChooseStationPlaylist(hDlg);
+            if (command == remove && row >= 0 && row < static_cast<int>(g_stationPlaylistPaths.size())) {
+                if (SameLocalPath(g_lastStationPlaylist, g_stationPlaylistPaths[row])) g_lastStationPlaylist.clear();
+                g_stationPlaylistPaths.erase(g_stationPlaylistPaths.begin() + row);
+                ListView_SetItemCount(hwndCtrl, static_cast<int>(g_stationPlaylistPaths.size()));
+                InvalidateRect(hwndCtrl, nullptr, FALSE);
+                SaveAppSettings();
+            }
+            return TRUE;
+        }
+        if (hwndCtrl == GetDlgItem(hDlg, IDC_FOLDER_LIST)) {
+            ShowLocalFoldersMenu(hDlg, hwndCtrl, { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+            return TRUE;
+        }
 
         if (hwndCtrl == hListView)
         {
@@ -4361,7 +6827,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
                 HBITMAP hEditIcon = nullptr;
                 if (itemIndex >= 0) {
                     AppendMenuW(hPopup, MF_SEPARATOR, 0, nullptr);
-                    AppendMenuW(hPopup, MF_STRING, ID_LIST_URL_EDIT_STATION, Tr("context.edit_station", L"Изменить название станции"));
+                    AppendMenuW(hPopup, MF_STRING, ID_LIST_URL_EDIT_STATION, Tr("main.station_properties", L"Свойства станции"));
                     hEditIcon = CreateMenuGlyphBitmap(hDlg, L"\uE70F");
                     SetMenuItemBitmapByCommand(hPopup, ID_LIST_URL_EDIT_STATION, hEditIcon);
 
@@ -4399,9 +6865,11 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
 
             int itemIndex = (int)SendMessage(hList, LB_ITEMFROMPOINT, 0, MAKELPARAM(ptClient.x, ptClient.y));
 
-            if (HIWORD(itemIndex) == 0)
+            const size_t row = LOWORD(itemIndex);
+            if (HIWORD(itemIndex) == 0 && row < g_fluentHistory.size())
             {
-                SendMessage(hList, LB_SETCURSEL, LOWORD(itemIndex), 0);
+                const std::wstring title = g_fluentHistory[row].title;
+                SendMessageW(hList, LB_SETCURSEL, row, 0);
 
                 HMENU hMenu = LoadMenu(GetModuleHandle(NULL), MAKEINTRESOURCE(IDR_CONTEXT_MENU));
                 if (hMenu)
@@ -4409,9 +6877,12 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
                     HMENU hSubMenu = GetSubMenu(hMenu, 0);
                     HBITMAP hCopyIcon = CreateMenuGlyphBitmap(hDlg, L"\uE8C8");
                     SetMenuItemBitmapByCommand(hSubMenu, ID_LISTBOX_COPY, hCopyIcon);
-                    TrackPopupMenu(hSubMenu, TPM_RIGHTBUTTON | TPM_TOPALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hDlg, NULL);
+                    const UINT command = TrackPopupMenu(hSubMenu,
+                        TPM_RIGHTBUTTON | TPM_TOPALIGN | TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                        pt.x, pt.y, 0, hDlg, nullptr);
                     DestroyMenu(hMenu);
                     if (hCopyIcon) DeleteObject(hCopyIcon);
+                    if (command == ID_LISTBOX_COPY) CopyHistoryTrackTitle(hDlg, title);
                 }
             }
         }
@@ -4424,7 +6895,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         LPMEASUREITEMSTRUCT pMIS = (LPMEASUREITEMSTRUCT)lParam;
         if (pMIS->CtlID == IDC_LIST2)
         {
-            pMIS->itemHeight = 22;
+            pMIS->itemHeight = FluentLargePx(kFluentRowHeight);
             return TRUE;
         }
     }
@@ -4437,190 +6908,30 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             return TRUE;
         }
 
-        if (pDIS->CtlType == ODT_STATIC && pDIS->CtlID == IDC_STATIC_NOW_PLAYING_BAR)
-        {
-            RECT rc = pDIS->rcItem;
-            const int width = rc.right - rc.left;
-            const int height = rc.bottom - rc.top;
-            HDC memDC = CreateCompatibleDC(pDIS->hDC);
-            HBITMAP memBmp = CreateCompatibleBitmap(pDIS->hDC, width, height);
-            HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
-
-            RECT localRc = { 0, 0, width, height };
-            HBRUSH hBack = CreateSolidBrush(RGB(245, 246, 248));
-            FillRect(memDC, &localRc, hBack);
-            DeleteObject(hBack);
-
-            HPEN hLinePen = CreatePen(PS_SOLID, 1, RGB(216, 220, 226));
-            HPEN hOldPen = (HPEN)SelectObject(memDC, hLinePen);
-            MoveToEx(memDC, localRc.left, localRc.bottom - 1, nullptr);
-            LineTo(memDC, localRc.right, localRc.bottom - 1);
-            SelectObject(memDC, hOldPen);
-            DeleteObject(hLinePen);
-
-            RECT rcContent = localRc;
-            InflateRect(&rcContent, -6, -1);
-            OffsetRect(&rcContent, 0, -1);
-
-            std::wstring barText = GetNowPlayingBarText();
-
-            SetBkMode(memDC, TRANSPARENT);
-            HFONT hOldFont = (HFONT)SelectObject(
-                memDC,
-                hListboxFont ? hListboxFont : hNowPlayingTitleFont);
-            SetTextColor(memDC, RGB(35, 35, 35));
-            DrawTextW(memDC, barText.c_str(), -1, &rcContent,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            SelectObject(memDC, hOldFont);
-
-            BitBlt(pDIS->hDC, rc.left, rc.top, width, height, memDC, 0, 0, SRCCOPY);
-            SelectObject(memDC, oldBmp);
-            DeleteObject(memBmp);
-            DeleteDC(memDC);
-
-            return TRUE;
-        }
-
-        if (pDIS->CtlType == ODT_BUTTON)
-        {
-            if (pDIS->CtlID == IDC_BUTTON_VOLUME) {
-                DrawVolumeButton(pDIS);
+        if (pDIS->CtlType == ODT_STATIC) {
+            switch (pDIS->CtlID) {
+            case IDC_STATIC_NOW_PLAYING_BAR:
+                DrawFluentStatusBar(pDIS);
+                return TRUE;
+            case IDC_STATIC_IMG: {
+                FillFluentRect(pDIS->hDC, pDIS->rcItem, g_fluent.paper);
+                FillFluentShape(pDIS->hDC, pDIS->rcItem, kCoverPlaceholderFill, FluentPx(kFluentMediaCornerRadius));
+                DrawUiIcon(pDIS->hDC, pDIS->rcItem, kCoverPlaceholderGlyph[0], FluentLargePx(16), kCoverPlaceholderInk);
+                if (g_fluentGdiToken) {
+                    Gdiplus::Graphics graphics(pDIS->hDC);
+                    PaintCoverTrackLabels(graphics, pDIS->rcItem.right, pDIS->rcItem.bottom);
+                }
                 return TRUE;
             }
-
-            COLORREF bgColor = (pDIS->itemState & ODS_SELECTED) ? RGB(200, 220, 255) : RGB(225, 235, 255);
-            if (pDIS->CtlID == IDC_BUTTON_PP) {
-                bgColor = (pDIS->itemState & ODS_SELECTED) ? RGB(180, 205, 240) : RGB(205, 220, 245);
             }
-            HBRUSH hBrush = CreateSolidBrush(bgColor);
-            FillRect(pDIS->hDC, &pDIS->rcItem, hBrush);
-            DeleteObject(hBrush);
-
-            HPEN hPen = CreatePen(PS_SOLID, 1, RGB(150, 170, 220));
-            HPEN hOldPen = (HPEN)SelectObject(pDIS->hDC, hPen);
-            HBRUSH hNullBrush = (HBRUSH)GetStockObject(NULL_BRUSH);
-            HBRUSH hOldBrush = (HBRUSH)SelectObject(pDIS->hDC, hNullBrush);
-
-            // Закруглённый прямоугольник: радиус 6x6
-            RoundRect(
-                pDIS->hDC,
-                pDIS->rcItem.left,
-                pDIS->rcItem.top,
-                pDIS->rcItem.right,
-                pDIS->rcItem.bottom,
-                6, 6
-            );
-
-            SelectObject(pDIS->hDC, hOldBrush);
-            SelectObject(pDIS->hDC, hOldPen);
-            DeleteObject(hPen);
-      
-            const wchar_t* icon = L"";
-            
-            switch (pDIS->CtlID)
-            {
-            case IDC_BUTTON_PP:
-            {
-                if (running.load())
-                {  icon = L"\ue769";
-                }
-                else
-                {  icon = L"\uE768";
-                }
-                break;
-            }
-            case IDC_BUTTON_REV: icon = L"\uE892"; break;
-            case IDC_BUTTON_FORV: icon = L"\uE893"; break;
-            case IDC_BUTTON_PREVIOUS_STATION: icon = L"\uE8EE"; break;
-            case IDC_BUTTON_EQ: icon = L"\uE9E9"; break;
-            case IDC_ST_SETTING: icon = L"\uE713"; break;
-            case IDC_BUTTON_REC: {
-                if (g_rec_semafor.load()) {
-                    icon = L"\uea3b";
-                }
-                else {
-                    icon = L"\uea3f";
-                }
-                break;
-            }
-            }
-
-            HFONT hOldFont = (HFONT)SelectObject(pDIS->hDC, hButtonFont);
-            SetTextColor(pDIS->hDC, RGB(0, 0, 0));
-            SetBkMode(pDIS->hDC, TRANSPARENT);
-            DrawTextW(pDIS->hDC, icon, -1, &pDIS->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(pDIS->hDC, hOldFont);
-
-            if (pDIS->itemState & ODS_FOCUS)
-            {
-                RECT rcFocus = pDIS->rcItem;
-                InflateRect(&rcFocus, -3, -3);
-
-                HPEN hFocusPen = CreatePen(PS_DOT, 1, RGB(80, 100, 160));
-                HPEN hOldFocusPen = (HPEN)SelectObject(pDIS->hDC, hFocusPen);
-                HBRUSH hFocusBrush = (HBRUSH)GetStockObject(NULL_BRUSH);
-                HBRUSH hOldFocusBrush = (HBRUSH)SelectObject(pDIS->hDC, hFocusBrush);
-
-                RoundRect(
-                    pDIS->hDC,
-                    rcFocus.left,
-                    rcFocus.top,
-                    rcFocus.right,
-                    rcFocus.bottom,
-                    6, 6
-                );
-
-                SelectObject(pDIS->hDC, hOldFocusBrush);
-                SelectObject(pDIS->hDC, hOldFocusPen);
-                DeleteObject(hFocusPen);
-            }
-            return TRUE;
-        }
-        else if (pDIS->CtlType == ODT_LISTBOX && pDIS->CtlID == IDC_LIST2)
-        {
-            if (pDIS->itemID == -1) return TRUE;
-                        
-            const bool isCurrent = (pDIS->itemID == 0);
-            const bool isSelected = (pDIS->itemState & ODS_SELECTED) != 0;
-
-            COLORREF clrText, clrBkg;
-            if (isSelected)
-            {
-                clrBkg = isCurrent ? RGB(220, 228, 238) : RGB(233, 230, 233);
-                clrText = RGB(20, 20, 20);
-            }
-            else
-            {
-                clrBkg = isCurrent ? RGB(242, 244, 247) : RGB(255, 255, 255);
-                clrText = RGB(0, 0, 0);
-            }
-
-            HBRUSH hBrush = CreateSolidBrush(clrBkg);
-            FillRect(pDIS->hDC, &pDIS->rcItem, hBrush);
-            DeleteObject(hBrush);
-                        
-            if (pDIS->itemID < (int)track_history.size()) {
-                if (!track_history.empty()) {
-                    const std::string& s = track_history[pDIS->itemID];
-                    std::wstring w = utf8_to_wstring(s);
-                    //OutputDebugString(w.c_str());
-                    // draw w.c_str()
-                    SetTextColor(pDIS->hDC, clrText);
-                    SetBkMode(pDIS->hDC, TRANSPARENT);
-                    RECT rcText = pDIS->rcItem; rcText.left += 5;
-                    HFONT hOldFont = (HFONT)SelectObject(pDIS->hDC, hListboxFont);
-                    DrawTextW(pDIS->hDC, w.c_str(), -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    SelectObject(pDIS->hDC, hOldFont);
-                }
-            }
-
-            if ((pDIS->itemState & ODS_FOCUS) && !(pDIS->itemState & ODS_SELECTED))
-            {
-                DrawFocusRect(pDIS->hDC, &pDIS->rcItem);
-            }
-            return TRUE;
         }
 
+        if (pDIS->CtlType == ODT_BUTTON && DrawFluentTransportButton(pDIS)) return TRUE;
+        if (pDIS->CtlType == ODT_LISTBOX && pDIS->CtlID == IDC_LIST2) {
+            // Defer native owner-draw requests to the buffered WM_PAINT.
+            InvalidateRect(pDIS->hwndItem, &pDIS->rcItem, FALSE);
+            return TRUE;
+        }
     }
     break;
     case WM_PAINT:
@@ -4632,9 +6943,11 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             CompactModeDrawChrome(hDlg, hdc);
         }
         else {
-            if (!redrawCoverImage(hDlg)) {
-                //LogToUI("Failed to redraw cover image after WM_PAINT");
-            }
+            DrawFluentChrome(hDlg, hdc);
+            RECT cover = {}, dirty = {};
+            GetWindowRect(GetDlgItem(hDlg, IDC_STATIC_IMG), &cover);
+            MapWindowPoints(HWND_DESKTOP, hDlg, reinterpret_cast<POINT*>(&cover), 2);
+            if (IntersectRect(&dirty, &cover, &ps.rcPaint)) redrawCoverImage(hDlg);
         }
 
 		EndPaint(hDlg, &ps);    
@@ -4645,70 +6958,89 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
     case WM_NOTIFY:
     {
         LPNMHDR lpnm = (LPNMHDR)lParam;
-        if (lpnm->code == NM_CUSTOMDRAW)
-        {
-            LPNMCUSTOMDRAW lpcd = (LPNMCUSTOMDRAW)lParam;
-            if (lpcd->hdr.idFrom == IDC_LIST_URL)
-            {
-                LPNMLVCUSTOMDRAW lplv = (LPNMLVCUSTOMDRAW)lParam;
-
-                switch (lplv->nmcd.dwDrawStage)
-                {
-                case CDDS_PREPAINT:
-                {
-                    // Сообщаем, что хотим получать уведомления для элементов
-                    SetWindowLongPtr(hDlg, DWLP_MSGRESULT, CDRF_NOTIFYITEMDRAW);
-                    return TRUE;
+        if (lpnm->idFrom == IDC_PLAYLIST_LIST) {
+            if (lpnm->code == NM_CLICK) {
+                ActivateStationPlaylistRow(hDlg, reinterpret_cast<NMITEMACTIVATE*>(lParam)->iItem);
+                return TRUE;
+            }
+            if (lpnm->code == LVN_GETDISPINFOW) {
+                auto& item = reinterpret_cast<NMLVDISPINFOW*>(lParam)->item;
+                const auto row = static_cast<size_t>(item.iItem);
+                if ((item.mask & LVIF_TEXT) && item.pszText && item.cchTextMax > 0 && row < g_stationPlaylistPaths.size()) {
+                    const auto name = std::filesystem::path(g_stationPlaylistPaths[row]).filename().wstring();
+                    lstrcpynW(item.pszText, name.c_str(), item.cchTextMax);
                 }
-                case CDDS_ITEMPREPAINT:
-                {
-                    lplv->clrText = RGB(32, 32, 32);
-                    // Set alternating row colors
-                    if ((lplv->nmcd.dwItemSpec % 2) == 0) {
-                        lplv->clrTextBk = RGB(255, 255, 255);
-                    }
-                    else {
-                        lplv->clrTextBk = RGB(244, 249, 252);
-                    }
-                    
-                    HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
-                    int itemIndex = (int)lplv->nmcd.dwItemSpec;
-
-                    // Получаем состояние элемента напрямую из ListView
-                    UINT itemState = ListView_GetItemState(
-                        hListView,
-                        itemIndex,
-                        LVIS_SELECTED | LVIS_FOCUSED
-                    );
-
-                    BOOL isSelected = (itemState & LVIS_SELECTED) != 0;
-                    BOOL isWindowFocused = (GetFocus() == hListView);
-
-                    if (isSelected)
-                    {
-                        if (isWindowFocused)
-                        {
-                            // Активное выделение (окно в фокусе)
-                            lplv->clrTextBk = RGB(200, 230, 245); 
-                            lplv->clrText = RGB(33, 33, 33); 
-                        }
-                        else
-                        {
-                            // Неактивное выделение (окно без фокуса)
-                            lplv->clrTextBk = GetSysColor(COLOR_BTNFACE); // Системный цвет неактивного выделения
-                            lplv->clrText = GetSysColor(COLOR_WINDOWTEXT);
-                        }
-
-                        //отключаем стандартную заливку системным цветом
-                        lplv->nmcd.uItemState &= ~CDIS_SELECTED;
-                    }
-
-                    SetWindowLongPtr(hDlg, DWLP_MSGRESULT, CDRF_NEWFONT);
-                    return TRUE;
+                return TRUE;
+            }
+            if (lpnm->code == LVN_GETINFOTIPW) {
+                auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(lParam);
+                const auto row = static_cast<size_t>(tip->iItem);
+                if (tip->cchTextMax > 0 && row < g_stationPlaylistPaths.size()) {
+                    lstrcpynW(tip->pszText, g_stationPlaylistPaths[row].c_str(), tip->cchTextMax);
                 }
+                return TRUE;
+            }
+        }
+        if (lpnm->idFrom == IDC_LIST_URL && lpnm->code == LVN_ITEMCHANGED) {
+            const auto* change = reinterpret_cast<const NMLISTVIEW*>(lParam);
+            if ((change->uChanged & LVIF_STATE) && (change->uNewState & LVIS_SELECTED) && change->iItem >= 0) {
+                if (auto* entry = FindRadioPlaylist(g_openStationPlaylist); entry && entry->loaded &&
+                    change->iItem < static_cast<int>(entry->stations.size())) {
+                    entry->selectedUrl = entry->stations[change->iItem].url;
                 }
             }
-
+        }
+        if (lpnm->idFrom == IDC_MAIN_LIST_TABS && lpnm->code == TCN_SELCHANGE) {
+            if (TabCtrl_GetCurSel(lpnm->hwndFrom) == 2 && g_localFolderRestore == LocalFolderRestore::Pending) {
+                g_localFolderRestore = LocalFolderRestore::Done;
+                if (const auto* root = FindLocalFolderRoot(g_lastLocalFolder)) {
+                    g_localFolderSelection = *root;
+                    SetLocalFolderView(hDlg, g_lastLocalFolder, {}, true);
+                }
+                else ShowSelectedMainList(hDlg);
+            }
+            else ShowSelectedMainList(hDlg);
+            SetWindowLongPtrW(hDlg, DWLP_MSGRESULT, 0);
+            return TRUE;
+        }
+        if (lpnm->idFrom == IDC_FOLDER_LIST) {
+            if (lpnm->code == NM_DBLCLK) {
+                ActivateLocalRow(hDlg, reinterpret_cast<NMITEMACTIVATE*>(lParam)->iItem);
+                return TRUE;
+            }
+            if (lpnm->code == LVN_GETINFOTIPW) {
+                auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(lParam);
+                const auto row = static_cast<size_t>(tip->iItem);
+                const wchar_t* path = nullptr;
+                if (g_openLocalFolder.empty() && row < g_localFolders.size()) path = g_localFolders[row].c_str();
+                else if (row < g_localRows.size()) path = g_localRows[row].path.c_str();
+                if (path && tip->cchTextMax > 0) lstrcpynW(tip->pszText, path, tip->cchTextMax);
+                return TRUE;
+            }
+            if (lpnm->code == LVN_GETDISPINFOW) {
+                auto& item = reinterpret_cast<NMLVDISPINFOW*>(lParam)->item;
+                if ((item.mask & LVIF_TEXT) && item.pszText && item.cchTextMax > 0) {
+                    const auto row = static_cast<size_t>(item.iItem);
+                    std::wstring text;
+                    if (g_openLocalFolder.empty() && row < g_localFolders.size()) {
+                        text = g_localFolders[row];
+                    }
+                    else if (row < g_localRows.size()) {
+                        const auto& local = g_localRows[row];
+                        text = local.info.title.empty() ? local.name : local.info.title;
+                    }
+                    lstrcpynW(item.pszText, text.c_str(), item.cchTextMax);
+                }
+                return TRUE;
+            }
+        }
+        if (lpnm->code == NM_CUSTOMDRAW) {
+            auto* custom = reinterpret_cast<NMCUSTOMDRAW*>(lParam);
+            if (lpnm->idFrom == IDC_BUTTON_VOLUME && custom->dwDrawStage == CDDS_PREPAINT) {
+                DrawFluentVolume(lpnm->hwndFrom, custom->hdc);
+                SetWindowLongPtrW(hDlg, DWLP_MSGRESULT, CDRF_SKIPDEFAULT);
+                return TRUE;
+            }
         }
         if (lpnm->code == NM_DBLCLK && lpnm->idFrom == IDC_LIST_URL)
         {
@@ -4725,6 +7057,11 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
        
     }
     break;
+    case WM_APP_RECORDING_STATE_CHANGED:
+        if (HWND hRec = GetDlgItem(hDlg, IDC_BUTTON_REC)) {
+            InvalidateRect(hRec, nullptr, FALSE);
+        }
+        return TRUE;
     case WM_APP_PLAYBACK_ERROR:
     {
         unsigned long messageGeneration = static_cast<unsigned long>(wParam);
@@ -4733,15 +7070,9 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             return (INT_PTR)TRUE;
         }
 
-        if (g_is_recording.load()){ 
-            g_rec_semafor.store(false);
-            // находится в file_recording.cpp
-            StopRecording();
-            HWND hRec = GetDlgItem(hDlg, IDC_BUTTON_REC);
-            if (hRec) {
-                InvalidateRect(hRec, NULL, TRUE); 
-                UpdateWindow(hRec);  
-            }
+        StopRecording();
+        if (HWND hRec = GetDlgItem(hDlg, IDC_BUTTON_REC)) {
+            InvalidateRect(hRec, nullptr, FALSE);
         }
         //перезагрузка
         int current_trying = 0;
@@ -4763,16 +7094,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
                 TrString("status.reconnect_attempt_middle", L" из ") +
                 std::to_wstring(MAX_RECONNECT_ATTEMPTS));
 
-            HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
-            int selected = ListView_GetSelectionMark(hListView);
-            if (g_currentlyPlayingIndex != -1) {
-                selected = g_currentlyPlayingIndex;
-            }
-            else {
-                selected = 0; // Default to first item
-            }
-
-            PlayAtIndex(selected, false);
+            PlayRadioStation(g_activeRadio, false);
         }
         else {
             reconnect_attempts = 0;
@@ -4784,6 +7106,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
     break;
     case WM_APP_ELAPSED_TIME:
     {
+        if (g_localMode) return 0;
         int total_sec = static_cast<int>(wParam);
         if (total_sec <= 0) {
             g_nowPlayingElapsed.clear();
@@ -4848,72 +7171,49 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_DESTROY:
     {
+        StopRecording();
+        QueuePlaybackRequest({});
+        if (g_playbackControlThread.joinable()) g_playbackControlThread.join();
+        ShutdownLocalLibrary();
         RemoveTrayIcon(hDlg);
         if (g_hTrackToast) {
             DestroyWindow(g_hTrackToast);
             g_hTrackToast = nullptr;
         }
 
-        HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
-        int itemCount = ListView_GetItemCount(hListView);
-        std::vector<PlaylistItem> currentPlaylist;
-        currentPlaylist.reserve(itemCount);
+        StopStationPlaylistWorkers(hDlg);
+        SaveAppSettings();
+        StopCoverArtworkWorkers();
 
-        for (int i = 0; i < itemCount; ++i) {
-            if (i < static_cast<int>(playlist.size())) {
-                PlaylistItem item;
-                item.name = playlist[i].name;
-                item.url = playlist[i].url;
-                item.disable_name_icy = playlist[i].disable_name_icy;
-                currentPlaylist.push_back(item);
-            }
+        for (HFONT font : { hListboxFont,
+            g_hFluentSmallFont, g_hFluentListHeadingFont,
+            g_hFluentHistoryTimeFont, g_hFluentStationNameFont, g_hFluentVolumeFont,
+            g_hCompactTextFont }) {
+            if (font) DeleteObject(font);
         }
-
-        savePlaylistToDat(L"app.dat", currentPlaylist, g_currentlyPlayingIndex);
-
-        StopPlaylistNameResolveThread();
-
-        if (hButtonFont) DeleteObject(hButtonFont);
-        if (hListboxFont) DeleteObject(hListboxFont);
-        if (hNowPlayingTitleFont) DeleteObject(hNowPlayingTitleFont);
         if (g_hPlaylistRowHeightImageList) {
             ImageList_Destroy(g_hPlaylistRowHeightImageList);
-            g_hPlaylistRowHeightImageList = NULL;
+            g_hPlaylistRowHeightImageList = nullptr;
         }
-        if (g_hbrBlack)  DeleteObject(g_hbrBlack);
-
-        if (g_hVolumeButton) {
-            RemoveWindowSubclass(g_hVolumeButton, VolumeButtonSubclassProc, 0);
-            g_hVolumeButton = NULL;
+        for (HBRUSH brush : { g_hbrBlack, g_hFluentPaper }) {
+            if (brush) DeleteObject(brush);
         }
-        ShutdownVolumeGdiplus();
+        g_hFluentPaper = nullptr;
+        g_hVolumeButton = nullptr;
 
         StopMetadataTimer();
 
-        if (g_is_recording.load())
-        {
-            g_rec_semafor.store(false);
-            // находится в file_recording.cpp
-            StopRecording();
-        }
+        FinishPendingRecordings();
 
-        StopPlayback();
-
-        if (g_playbackControlThread.joinable()) {
-            g_playbackControlThread.join();
-        }
-         
         cleanupSDL();
-
-        g_stopImageThread.store(true);
-        if (g_imageUrlThread.joinable()) {
-            g_imageUrlThread.join();
+        if (g_fluentGdiToken) {
+            Gdiplus::GdiplusShutdown(g_fluentGdiToken);
+            g_fluentGdiToken = 0;
         }
 
         // находится в cover_art.cpp
         SaveCoverCacheIndex();
                           
-        DeleteCriticalSection(&g_url_vec_cs);
 
         EndDialog(hDlg, 0);
 
@@ -4923,12 +7223,11 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
     return (INT_PTR)FALSE;
 }
 
-void PlaybackControlFunction(std::string url) {
-    // Новый запрос сразу делает старые ошибки/повторы неактуальными.
-    unsigned long playbackGeneration = g_playbackGeneration.fetch_add(1) + 1;
-
+void PlaybackControlFunction(std::string url, unsigned long playbackGeneration) {
     StopPlayback();
 
+    // Do not clear cancellation after the UI has queued a newer source.
+    std::lock_guard commandLock(ControlVectorMutex);
     if (playbackGeneration != g_playbackGeneration.load()) {
         return;
     }
@@ -4998,7 +7297,7 @@ void PlaybackControlFunction(std::string url) {
         AVDictionary* options = nullptr;
 
         // 1. Заголовки и User-Agent 
-        av_dict_set(&options, "user_agent", "WinAmp/5.0", 0);
+        av_dict_set(&options, "user_agent", kRadioUserAgent, 0);
         av_dict_set(&options, "headers", "Icy-MetaData: 1\r\n", 0);
 
         // 2. Таймаут установки соединения (в микросекундах). 
@@ -5207,13 +7506,22 @@ void PlaybackControlFunction(std::string url) {
 
 void StartPlaybackThread(const char* url) {
     if (!url || strlen(url) == 0) return;
+    QueuePlaybackRequest({ PlaybackRequestKind::Radio, 0, url });
+}
 
+static unsigned long QueuePlaybackRequest(PlaybackRequest request)
+{
+    unsigned long generation;
     {
         std::lock_guard<std::mutex> lock(ControlVectorMutex);
-        g_controlVector.push_back(std::string(url));
+        generation = g_playbackGeneration.fetch_add(1) + 1;
+        request.generation = generation;
+        g_quit_flag.store(true);
+        CancelLocalPlaybackWorker();
+        g_controlVector.push_back(std::move(request));
 
         if (g_controlThreadRunning.load()) {
-            return;
+            return generation;
         }
 
         g_controlThreadRunning.store(true);
@@ -5226,7 +7534,7 @@ void StartPlaybackThread(const char* url) {
     g_playbackControlThread = std::thread([]() {
 
         for (;;) {
-            std::string lastUrl;
+            PlaybackRequest pending;
 
             {
                 std::lock_guard<std::mutex> lock(ControlVectorMutex);
@@ -5235,16 +7543,26 @@ void StartPlaybackThread(const char* url) {
                     return;
                 }
 
-                lastUrl = std::move(g_controlVector.back());
+                pending = std::move(g_controlVector.back());
                 g_controlVector.clear();
             }
 
-            if (!lastUrl.empty()) {
-                PlaybackControlFunction(lastUrl);
+            StopLocalPlaybackWorker(pending.kind == PlaybackRequestKind::Local);
+            if (pending.kind == PlaybackRequestKind::Radio) {
+                PlaybackControlFunction(std::move(pending.url), pending.generation);
+            }
+            else {
+                StopPlayback();
+                std::lock_guard commandLock(ControlVectorMutex);
+                if (pending.kind == PlaybackRequestKind::Local &&
+                    pending.generation == g_playbackGeneration.load()) {
+                    StartLocalPlaybackWorker(g_hMainWnd, std::move(pending.path), pending.generation);
+                }
             }
         }
 
         });
+    return generation;
 }
 
 
@@ -5295,14 +7613,10 @@ void StopPlayback(bool resetDisplayedBitrate) {
 }
 
 static void StopPlaybackAsync() {
-    g_playbackGeneration.fetch_add(1);
-    g_quit_flag.store(true);
+    QueuePlaybackRequest({});
     running.store(false);
 
     PostMessageW(g_hMainWnd, WM_APP_ELAPSED_TIME, 0, 0);
     PostFfmpegStatus(TrString("status.stopped", L"Остановлено"));
 
-    std::thread([]() {
-        StopPlayback();
-    }).detach();
 }

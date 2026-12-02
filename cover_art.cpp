@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,17 +15,128 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <gdiplus.h>
+#include <regex>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 #include <wininet.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "windowscodecs.lib")
 
-static bool TryLoadCoverFromCache(const std::wstring& trackName);
-static bool DownloadCoverToCurrentAndCache(const std::wstring& imageUrl, const std::wstring& trackName);
+struct CoverLookupRequest {
+    std::wstring name;
+    std::wstring stationUrl;
+    unsigned long generation = 0;
+    bool stationArtwork = false;
 
-static bool is_image_url_valid(const std::wstring& url)
+    bool operator==(const CoverLookupRequest& other) const
+    {
+        return generation == other.generation && stationArtwork == other.stationArtwork &&
+            name == other.name && stationUrl == other.stationUrl;
+    }
+};
+
+static bool DownloadCoverToCurrentAndCache(const std::wstring& imageUrl, const CoverLookupRequest& cover);
+
+enum class ThumbnailPhase { Cache, Reading, Network, Downloading, Ready };
+
+struct StationThumbnailJob {
+    StationThumbnailRequest request;
+    ThumbnailPhase phase = ThumbnailPhase::Cache;
+    bool wanted = true;
+};
+
+static std::mutex g_coverWorkMutex;
+static std::condition_variable g_coverWorkReady;
+static std::condition_variable g_thumbnailCacheWorkReady;
+static std::condition_variable g_stationLogoWorkReady;
+static std::atomic<bool> g_stopCoverArtwork{ false };
+static HWND g_coverArtworkWindow = nullptr;
+static std::thread g_coverLookupWorker;
+static std::thread g_thumbnailCacheWorker;
+static std::thread g_stationLogoWorker;
+static CoverLookupRequest g_pendingCover;
+static CoverLookupRequest g_lastQueuedCover;
+static std::vector<StationThumbnailJob> g_stationThumbnailJobs;
+static std::vector<StationThumbnailResult> g_readyThumbnails;
+
+static bool IsCurrentCoverRequest(const CoverLookupRequest& cover)
+{
+    std::lock_guard<std::mutex> lock(g_coverWorkMutex);
+    return !g_stopCoverArtwork.load() && cover.generation == g_playbackGeneration.load() &&
+        g_lastQueuedCover == cover;
+}
+
+static void QueueArtwork(CoverLookupRequest cover)
+{
+    if (cover.name.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_coverWorkMutex);
+        if (g_stopCoverArtwork.load() || cover.generation != g_playbackGeneration.load() ||
+            g_lastQueuedCover == cover) return;
+        g_pendingCover = std::move(cover);
+        g_lastQueuedCover = g_pendingCover;
+    }
+    g_coverWorkReady.notify_one();
+}
+
+void QueueCoverLookup(const std::wstring& track, const std::wstring& stationUrl, unsigned long generation)
+{
+    QueueArtwork({ track, stationUrl, generation, false });
+}
+
+void QueueStationArtworkSearch(const std::wstring& stationName, const std::wstring& stationUrl, unsigned long generation)
+{
+    static const std::wregex codecSuffix(
+        LR"(\s+\((?:HE-AAC(?:v[12])?|AAC\+?|MP3|OGG|OPUS|FLAC)(?:\s+[0-9]+\s*(?:k|kbps|kbit/s)?)?\)$)",
+        std::regex_constants::icase);
+    QueueArtwork({ std::regex_replace(stationName, codecSuffix, L""), stationUrl, generation, true });
+}
+
+void SetStationThumbnailRequests(const std::vector<StationThumbnailRequest>& requests)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_coverWorkMutex);
+        if (g_stopCoverArtwork.load()) return;
+
+        std::vector<StationThumbnailJob> jobs;
+        jobs.reserve(requests.size() + 2);
+        for (const auto& request : requests) {
+            const auto previous = std::find_if(g_stationThumbnailJobs.begin(), g_stationThumbnailJobs.end(),
+                [&](const StationThumbnailJob& job) { return job.request == request; });
+            jobs.push_back({ request, previous == g_stationThumbnailJobs.end() ? ThumbnailPhase::Cache : previous->phase, true });
+        }
+        // Keep in-flight work until it finishes, but do not start stale jobs after scrolling.
+        for (auto& previous : g_stationThumbnailJobs) {
+            if ((previous.phase == ThumbnailPhase::Reading || previous.phase == ThumbnailPhase::Downloading) &&
+                std::find(requests.begin(), requests.end(), previous.request) == requests.end()) {
+                previous.wanted = false;
+                jobs.push_back(std::move(previous));
+            }
+        }
+        g_stationThumbnailJobs.swap(jobs);
+    }
+    g_thumbnailCacheWorkReady.notify_one();
+    g_stationLogoWorkReady.notify_one();
+}
+
+std::vector<StationThumbnailResult> TakeStationThumbnailResults()
+{
+    std::lock_guard<std::mutex> lock(g_coverWorkMutex);
+    std::vector<StationThumbnailResult> results;
+    results.swap(g_readyThumbnails);
+    g_stationThumbnailJobs.erase(std::remove_if(g_stationThumbnailJobs.begin(), g_stationThumbnailJobs.end(),
+        [](const StationThumbnailJob& job) { return job.phase == ThumbnailPhase::Ready; }), g_stationThumbnailJobs.end());
+    return results;
+}
+
+static bool is_image_url_valid(const std::wstring& url, DWORD minimumSize = 35000)
 {
     if (url.empty()) return false;
 
@@ -66,7 +179,7 @@ static bool is_image_url_valid(const std::wstring& url)
                 DWORD sizeLen = sizeof(fileSize);
                 if (HttpQueryInfoW(hUrl, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &fileSize, &sizeLen, nullptr))
                 {
-                    isValid = (fileSize > 35000 && fileSize < 1000000);
+                    isValid = (fileSize > minimumSize && fileSize < 1000000);
                 }
             }
         }
@@ -79,28 +192,54 @@ static bool is_image_url_valid(const std::wstring& url)
 }
 
 //  HTTP GET через WinINet
-static std::string SimpleHttpGet(const std::wstring& url)
+static std::string SimpleHttpGet(const std::wstring& url, const std::function<bool()>& wanted = {},
+    size_t maxBytes = 0)
 {
+    if (wanted && !wanted()) return {};
     HINTERNET hInternet = InternetOpen(
         L"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0",
         INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
     if (!hInternet) return "";
+    if (maxBytes) {
+        DWORD timeout = 2000;
+        InternetSetOption(hInternet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
+        InternetSetOption(hInternet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
+        InternetSetOption(hInternet, INTERNET_OPTION_SEND_TIMEOUT, &timeout, sizeof(timeout));
+    }
 
     HINTERNET hConnect = InternetOpenUrlW(
         hInternet, url.c_str(),
         NULL, 0,
-        INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE,
+        INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE |
+            (maxBytes ? INTERNET_FLAG_NO_UI | INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_AUTH : 0),
         0);
     if (!hConnect) {
         InternetCloseHandle(hInternet);
         return "";
     }
+    if (maxBytes) {
+        DWORD status = 0, bytes = sizeof(status);
+        if (!HttpQueryInfoW(hConnect, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &bytes, nullptr) ||
+            status < 200 || status >= 300) {
+            InternetCloseHandle(hConnect);
+            InternetCloseHandle(hInternet);
+            return {};
+        }
+    }
 
     std::string result;
     char buffer[8192];
     DWORD bytesRead = 0;
-    while (InternetReadFile(hConnect, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0)
+    const ULONGLONG started = GetTickCount64();
+    for (;;) {
+        if ((wanted && !wanted()) || !InternetReadFile(hConnect, buffer, sizeof(buffer) - 1, &bytesRead) ||
+            (maxBytes && (bytesRead > maxBytes - result.size() || GetTickCount64() - started > 8000))) {
+            if (maxBytes) result.clear();
+            break;
+        }
+        if (!bytesRead) break;
         result.append(buffer, bytesRead);
+    }
 
     InternetCloseHandle(hConnect);
     InternetCloseHandle(hInternet);
@@ -343,7 +482,7 @@ static bool MatchArtists(const std::string& foundArtistLower,
 
 static std::wstring ParseITunesArtworkFiltered(const std::string& json,
     const std::wstring& artistName,
-    const std::wstring& trackName)
+    const std::wstring& trackName, const std::wstring* album = nullptr)
 {
     const std::string trackKey = "\"trackName\":\"";
     const std::string artistKey = "\"artistName\":\"";
@@ -351,8 +490,10 @@ static std::wstring ParseITunesArtworkFiltered(const std::string& json,
 
     std::string artistLower = wstring_to_utf8(artistName);
     std::string trackLower = wstring_to_utf8(trackName);
-    std::transform(artistLower.begin(), artistLower.end(), artistLower.begin(), ::tolower);
-    std::transform(trackLower.begin(), trackLower.end(), trackLower.begin(), ::tolower);
+    const auto lower = [](unsigned char c) { return static_cast<char>(std::tolower(c)); };
+    std::transform(artistLower.begin(), artistLower.end(), artistLower.begin(), lower);
+    std::transform(trackLower.begin(), trackLower.end(), trackLower.begin(), lower);
+    std::wstring firstMatch;
 
     //LogToUI(json) ;
 
@@ -397,15 +538,15 @@ static std::wstring ParseITunesArtworkFiltered(const std::string& json,
         std::string foundTrackLower = foundTrack;
         std::string foundArtistLower = foundArtist;
         std::transform(foundTrackLower.begin(), foundTrackLower.end(),
-            foundTrackLower.begin(), ::tolower);
+            foundTrackLower.begin(), lower);
         std::transform(foundArtistLower.begin(), foundArtistLower.end(),
-            foundArtistLower.begin(), ::tolower);
+            foundArtistLower.begin(), lower);
 
         //LogToUI("iTunes кандидат: [" + foundArtist + "] - [" + foundTrack + "]");
 
         bool artistMatch = MatchArtists(foundArtistLower, artistLower);
 
-        if (artistMatch)
+        if (artistMatch && (!album || foundTrackLower == trackLower))
         {
             auto artPos = record.find(artworkKey);
             if (artPos != std::string::npos)
@@ -419,14 +560,25 @@ static std::wstring ParseITunesArtworkFiltered(const std::string& json,
                     if (sizePos != std::string::npos)
                         artUrl.replace(sizePos, 9, "600x600bb");
                     //LogToUI("iTunes matched: [" + foundArtist + "] - [" + foundTrack + "]");
-                    return utf8_to_wstring(artUrl);
+                    auto imageUrl = utf8_to_wstring(artUrl);
+                    if (!album || album->empty()) return imageUrl;
+                    constexpr char albumKey[] = "\"collectionName\":\"";
+                    const auto key = record.find(albumKey);
+                    if (key != std::string::npos) {
+                        const auto start = key + sizeof(albumKey) - 1;
+                        const auto end = record.find('"', start);
+                        if (end != std::string::npos && CompareStringOrdinal(
+                            utf8_to_wstring(record.substr(start, end - start)).c_str(), -1,
+                            album->c_str(), -1, TRUE) == CSTR_EQUAL) return imageUrl;
+                    }
+                    if (firstMatch.empty()) firstMatch = std::move(imageUrl);
                 }
             }
         }
 
         pos = objEnd + 1; // переходим к следующей записи
     }
-    return L"";
+    return firstMatch;
 }
 
 static std::wstring TryITunes(const std::wstring& trackName)
@@ -458,24 +610,22 @@ static std::wstring TryITunes(const std::wstring& trackName)
     return ParseITunesArtworkFiltered(json, artistW, trackW);
 }
 
-//вспомогательная гп для проверки повторяющихся URL из Bing Images
+// Last image URL used by the track artwork search.
 static std::string OldUrlImage;
 
 static constexpr uintmax_t COVER_CACHE_MAX_BYTES = 30ull * 1024ull * 1024ull;
 static const wchar_t* COVER_CACHE_DIR = L"cover_cache";
-static const wchar_t* CURRENT_COVER_FILE = L"cover_cache\\cover.jpg";
-
-static bool TryBingImages(const std::wstring& trackName)
-{        
-    std::string encoded = url_encode(wstring_to_utf8(trackName));
-
-    /*std::string url = "https://www.bing.com/images/search?q=song%20cover%20" + encoded + "&form=HDRSC3&first=1&qft=+filterui:aspect-square";*/
-
-    std::string url = "https://www.bing.com/images/search?q=%2bsong%20cover%20'"
-        + encoded +
-        "'&form=HDRSC3&first=1&qft=+filterui:aspect-square";
-
-    //LogToUI("BingImages for url: " + url);
+static bool TryImageSearch(const std::wstring& name, bool stationArtwork, int maxCandidates,
+    const std::function<bool()>& wanted, const std::function<bool(const std::wstring&)>& useImage,
+    std::string& lastImage)
+{
+    const bool bounded = maxCandidates > 0;
+    const std::string encoded = url_encode(wstring_to_utf8(name));
+    const std::string url = stationArtwork
+        ? "https://www.bing.com/images/async?q=" + encoded +
+            "%20logo%20radio&first=1&count=35&relp=35&scenario=ImageBasicHover"
+        : "https://www.bing.com/images/search?q=%2bsong%20cover%20'" + encoded +
+            "'&form=HDRSC3&first=1&qft=+filterui:aspect-square";
 
     std::wstring headers =
         L"Accept: text/html,application/xhtml+xml\r\n"
@@ -485,6 +635,12 @@ static bool TryBingImages(const std::wstring& trackName)
         L"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/255.0",
         INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
     if (!hInternet) return false;
+    if (bounded) {
+        DWORD timeout = 2000;
+        InternetSetOption(hInternet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
+        InternetSetOption(hInternet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
+        InternetSetOption(hInternet, INTERNET_OPTION_SEND_TIMEOUT, &timeout, sizeof(timeout));
+    }
 
     HINTERNET hConnect = InternetOpenUrlW(
         hInternet, utf8_to_wstring(url).c_str(),
@@ -496,7 +652,9 @@ static bool TryBingImages(const std::wstring& trackName)
     std::string html;
     char buffer[8192];
     DWORD bytesRead = 0;
-    while (InternetReadFile(hConnect, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0)
+    const ULONGLONG started = GetTickCount64();
+    while ((!bounded || (html.size() < 1024 * 1024 && wanted() && GetTickCount64() - started < 8000)) &&
+        InternetReadFile(hConnect, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0)
         html.append(buffer, bytesRead);
 
     InternetCloseHandle(hConnect);
@@ -511,6 +669,7 @@ static bool TryBingImages(const std::wstring& trackName)
 
     while ((pos = html.find(key, pos)) != std::string::npos)
     {
+        if (!wanted()) return false;
         pos += key.size();
 
         auto end = html.find("&", pos);
@@ -534,12 +693,12 @@ static bool TryBingImages(const std::wstring& trackName)
 
         if (decoded.size() < 10) { pos++; continue; }
 
-        if (OldUrlImage == decoded) {
+        if (lastImage == decoded) {
             pos++;
             continue;
         }
 
-        OldUrlImage = decoded;
+        lastImage = decoded;
 
         std::wstring decodedUrlW = utf8_to_wstring(decoded);
 
@@ -551,15 +710,8 @@ static bool TryBingImages(const std::wstring& trackName)
 
         //LogToUI(wstring_to_utf8(decodedUrlW));
 
-        if (is_image_url_valid(decodedUrlW))
-        {
-            if (DownloadCoverToCurrentAndCache(decodedUrlW, trackName))
-            {
-                //LogToUI(wstring_to_utf8(trackName));
-                PostMessage(g_hMainWnd, WM_APP_COVER_DOWNLOADED, 0, 0);
-                return true;  // нашли и скачали - выходим
-            }
-        }
+        if (bounded && maxCandidates-- == 0) break;
+        if (useImage(decodedUrlW)) return true;
 
         pos++;
     }
@@ -567,57 +719,99 @@ static bool TryBingImages(const std::wstring& trackName)
     return false; // ни один не подошёл
 }
 
-// Основной поток
-void GetImageUrlThread()
+static LocalArtworkImage NormalizeLocalArtwork(IWICImagingFactory* factory, std::string& data)
 {
-    g_bIsImageUrlThreadRunning = true;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT width = 0, height = 0;
+    if (data.empty() || FAILED(factory->CreateStream(stream.GetAddressOf())) ||
+        FAILED(stream->InitializeFromMemory(reinterpret_cast<BYTE*>(data.data()), static_cast<DWORD>(data.size()))) ||
+        FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand,
+            decoder.GetAddressOf())) ||
+        FAILED(decoder->GetFrame(0, frame.GetAddressOf())) || FAILED(frame->GetSize(&width, &height)) ||
+        (std::min)(width, height) < 100 || (std::max)(width, height) > 4096) return {};
 
-    std::wstring trackName;
-    EnterCriticalSection(&g_url_vec_cs);
-    if (vec_url.empty()) {
-        LeaveCriticalSection(&g_url_vec_cs);
-        g_bIsImageUrlThreadRunning = false;
-        return;
-    }
-    trackName = vec_url.back();
-    vec_url.clear();
-    LeaveCriticalSection(&g_url_vec_cs);
+    const UINT side = (std::max)(width, height);
+    const UINT outW = side > 800 ? width * 800 / side : width;
+    const UINT outH = side > 800 ? height * 800 / side : height;
+    ComPtr<IWICBitmapScaler> scaler;
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateBitmapScaler(scaler.GetAddressOf())) ||
+        FAILED(scaler->Initialize(frame.Get(), outW, outH, WICBitmapInterpolationModeFant)) ||
+        FAILED(factory->CreateFormatConverter(converter.GetAddressOf())) ||
+        FAILED(converter->Initialize(scaler.Get(), GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone,
+            nullptr, 0, WICBitmapPaletteTypeCustom))) return {};
 
-    if (trackName.empty()) {
-        g_bIsImageUrlThreadRunning = false;
-        return;
-    }
-    //ищем сначала в кеше
-    if (TryLoadCoverFromCache(trackName)) {
-        //LogToUI("Loaded cover from cache for: " + wstring_to_utf8(trackName));
-        PostMessage(g_hMainWnd, WM_APP_COVER_DOWNLOADED, 0, 0);
-        g_bIsImageUrlThreadRunning = false;
-        return;
-    }
-    //Trying iTunes...
-    std::wstring artUrlW = TryITunes(trackName);
+    ComPtr<IStream> output;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> jpeg;
+    ComPtr<IPropertyBag2> options;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, output.GetAddressOf())) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, encoder.GetAddressOf())) ||
+        FAILED(encoder->Initialize(output.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(encoder->CreateNewFrame(jpeg.GetAddressOf(), options.GetAddressOf()))) return {};
 
-    if (!artUrlW.empty())
-    {
-        if (is_image_url_valid(artUrlW))
-        {
-            if (DownloadCoverToCurrentAndCache(artUrlW, trackName))
-            {
-                PostMessage(g_hMainWnd, WM_APP_COVER_DOWNLOADED, 0, 0);
-                g_bIsImageUrlThreadRunning = false;
-                return;
-            }
+    wchar_t qualityName[] = L"ImageQuality";
+    PROPBAG2 property{};
+    property.pstrName = qualityName;
+    VARIANT quality{};
+    quality.vt = VT_R4;
+    quality.fltVal = 0.93f;
+    WICPixelFormatGUID pixelFormat = GUID_WICPixelFormat24bppBGR;
+    if (FAILED(options->Write(1, &property, &quality)) ||
+        FAILED(jpeg->Initialize(options.Get())) || FAILED(jpeg->SetSize(outW, outH)) ||
+        FAILED(jpeg->SetPixelFormat(&pixelFormat)) || !IsEqualGUID(pixelFormat, GUID_WICPixelFormat24bppBGR) ||
+        FAILED(jpeg->WriteSource(converter.Get(), nullptr)) || FAILED(jpeg->Commit()) ||
+        FAILED(encoder->Commit()) || FAILED(output->Seek({}, STREAM_SEEK_SET, nullptr))) return {};
+
+    STATSTG stats{};
+    if (FAILED(output->Stat(&stats, STATFLAG_NONAME)) || !stats.cbSize.QuadPart ||
+        stats.cbSize.QuadPart > 2 * 1024 * 1024) return {};
+    std::vector<uint8_t> bytes(stats.cbSize.LowPart);
+    ULONG read = 0;
+    if (FAILED(output->Read(bytes.data(), stats.cbSize.LowPart, &read)) || read != stats.cbSize.LowPart) return {};
+    return { std::move(bytes), outW, outH };
+}
+
+LocalArtworkCandidates FindLocalArtworkCandidates(const std::wstring& artist, const std::wstring& title,
+    const std::wstring& album, const std::function<bool()>& wanted)
+{
+    LocalArtworkCandidates result;
+    const auto addUrl = [&](const std::wstring& url) {
+        if (url.compare(0, 8, L"https://") == 0 &&
+            std::find(result.urls.begin(), result.urls.end(), url) == result.urls.end()) {
+            result.urls.push_back(url);
         }
-    }
+        return false;
+    };
+    const auto term = url_encode_itunes(wstring_to_utf8(artist + L" " + title));
+    const auto catalog = utf8_to_wstring("https://itunes.apple.com/search?term=" + term + "&media=music&entity=song&limit=25");
+    addUrl(ParseITunesArtworkFiltered(SimpleHttpGet(catalog, wanted, 1024 * 1024), artist, title, &album));
+    if (!wanted()) return {};
+    std::string lastImage;
+    const auto query = artist + L" - " + title + (album.empty() ? L"" : L" " + album);
+    TryImageSearch(query, false, 24, wanted, addUrl, lastImage);
+    return result;
+}
 
-    //Bing Images
-    if (!TryBingImages(trackName))
-    {
-        //todo показываем дефолтную картинку, вместо скачивания с интернета.
-        //LogToUI(wstring_to_utf8(trackName));
+LocalArtworkImage LoadNextLocalArtwork(LocalArtworkCandidates& candidates, const std::function<bool()>& wanted)
+{
+    if (!candidates.HasMore() || !wanted()) return {};
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(factory.GetAddressOf())))) {
+        candidates.next = candidates.urls.size();
+        return {};
     }
-
-    g_bIsImageUrlThreadRunning = false;
+    while (candidates.HasMore() && wanted()) {
+        auto data = SimpleHttpGet(candidates.urls[candidates.next++], wanted, 4 * 1024 * 1024);
+        if (!wanted()) return {};
+        auto image = NormalizeLocalArtwork(factory.Get(), data);
+        if (!image.jpeg.empty()) return image;
+    }
+    return {};
 }
 
 static std::wstring TrimWideCopy(const std::wstring& text)
@@ -684,11 +878,21 @@ static std::filesystem::path MakeCoverCachePath(const std::wstring& trackName)
     return std::filesystem::path(COVER_CACHE_DIR) / hashBuf;
 }
 
+static std::filesystem::path MakeStationArtworkCachePath(const std::wstring& stationUrl)
+{
+    wchar_t filename[40] = {};
+    swprintf_s(filename, L"station-artwork-%016llx", static_cast<unsigned long long>(Fnv1a64Wide(stationUrl)));
+    return std::filesystem::path(COVER_CACHE_DIR) / filename;
+}
+
 static bool EnsureCoverCacheDirectory()
 {
     std::error_code ec;
     std::filesystem::create_directories(COVER_CACHE_DIR, ec);
-    return !ec && std::filesystem::is_directory(COVER_CACHE_DIR, ec);
+    if (ec) return false;
+    const DWORD attributes = GetFileAttributesW(COVER_CACHE_DIR);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
 static bool IsRegularNonEmptyFile(const std::filesystem::path& path)
@@ -698,13 +902,77 @@ static bool IsRegularNonEmptyFile(const std::filesystem::path& path)
         std::filesystem::file_size(path, ec) > 0 && !ec;
 }
 
-static bool IsCoverCacheServiceFile(const std::filesystem::path& path)
+std::wstring FindCachedTrackArtwork(const std::wstring& trackName)
 {
-    const std::wstring filename = path.filename().wstring();
-    return filename == L"cover.jpg" ||
-        filename == L"cache.dat" ||
-        filename == L"cache.dat.tmp" ||
-        filename.rfind(L"cover.tmp.", 0) == 0;
+    if (trackName.empty()) return {};
+    const auto path = MakeCoverCachePath(trackName);
+    return IsRegularNonEmptyFile(path) ? path.wstring() : std::wstring{};
+}
+
+static bool IsCoverCacheEntryName(std::wstring_view name)
+{
+    const auto isHash = [](std::wstring_view key) {
+        return key.size() == 16 && std::all_of(key.begin(), key.end(), [](wchar_t ch) {
+            return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f');
+        });
+    };
+    if (isHash(name)) return true;
+    constexpr std::wstring_view artwork = L"station-artwork-";
+    if (name.compare(0, artwork.size(), artwork) == 0) return isHash(name.substr(artwork.size()));
+
+    constexpr std::wstring_view suffix = L".thumb";
+    for (const std::wstring_view prefix : { L"station-track-", L"station-logo-", L"station-bing-" }) {
+        if (name.size() == prefix.size() + 16 + suffix.size() &&
+            name.compare(0, prefix.size(), prefix) == 0 &&
+            name.compare(prefix.size() + 16, suffix.size(), suffix) == 0 &&
+            isHash(name.substr(prefix.size(), 16))) return true;
+    }
+    return false;
+}
+
+static uintmax_t CoverCacheFileSize(const std::filesystem::path& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) ||
+        (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return 0;
+    ULARGE_INTEGER size;
+    size.LowPart = data.nFileSizeLow;
+    size.HighPart = data.nFileSizeHigh;
+    return size.QuadPart;
+}
+
+static bool IsCoverCacheTemporaryName(std::wstring_view name)
+{
+    // cover.tmp.station-artwork is a legacy image, not an unfinished download.
+    if (name == L"cache.dat.tmp" || name == L"cover.tmp.station-logo") return true;
+    const auto digits = [](std::wstring_view part) {
+        return !part.empty() && std::all_of(part.begin(), part.end(), [](wchar_t ch) {
+            return ch >= L'0' && ch <= L'9';
+        });
+    };
+    constexpr std::wstring_view thumb = L"cover.tmp.station-thumb-";
+    if (name.compare(0, thumb.size(), thumb) == 0) return digits(name.substr(thumb.size()));
+    constexpr std::wstring_view download = L"cover.tmp.";
+    if (name.compare(0, download.size(), download) != 0) return false;
+    name.remove_prefix(download.size());
+    const auto separator = name.find(L'.');
+    return separator != std::wstring_view::npos &&
+        digits(name.substr(0, separator)) && digits(name.substr(separator + 1));
+}
+
+static void RemoveStaleCoverCacheTemps()
+{
+    if (!EnsureCoverCacheDirectory()) return;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(COVER_CACHE_DIR, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& path = it->path();
+        if (!IsCoverCacheTemporaryName(path.filename().native())) continue;
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            DeleteFileW(path.c_str());
+        }
+    }
 }
 
 struct CoverCacheRecord {
@@ -757,25 +1025,14 @@ static void RebuildCoverCacheIndexFromDiskLocked()
         return;
 
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(COVER_CACHE_DIR, ec)) {
-        if (ec)
-            break;
-
-        std::error_code itemEc;
-        if (!entry.is_regular_file(itemEc) || itemEc)
-            continue;
-
-        if (IsCoverCacheServiceFile(entry.path()))
-            continue;
-
-        const uintmax_t size = entry.file_size(itemEc);
-        if (itemEc || size == 0)
-            continue;
-
+    for (std::filesystem::directory_iterator it(COVER_CACHE_DIR, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& path = it->path();
         CoverCacheRecord record;
-        record.filename = entry.path().filename().wstring();
-        record.size = size;
-        record.created = GetFileCreationTimeOrNow(entry.path());
+        record.filename = path.filename().wstring();
+        if (!IsCoverCacheEntryName(record.filename)) continue;
+        record.size = CoverCacheFileSize(path);
+        if (record.size == 0) continue;
+        record.created = GetFileCreationTimeOrNow(path);
         g_coverCacheIndex[record.filename] = record;
     }
 
@@ -791,7 +1048,9 @@ static void LoadCoverCacheIndexLocked()
     if (!EnsureCoverCacheDirectory())
         return;
 
-    std::ifstream file(std::filesystem::path(COVER_CACHE_DIR) / L"cache.dat", std::ios::binary);
+    const auto indexPath = std::filesystem::path(COVER_CACHE_DIR) / L"cache.dat";
+    std::ifstream file;
+    if (CoverCacheFileSize(indexPath) != 0) file.open(indexPath, std::ios::binary);
     if (!file.is_open()) {
         RebuildCoverCacheIndexFromDiskLocked();
         return;
@@ -807,13 +1066,9 @@ static void LoadCoverCacheIndexLocked()
             continue;
 
         std::wstring wFilename = utf8_to_wstring(filename);
+        if (!IsCoverCacheEntryName(wFilename)) continue;
         const std::filesystem::path cachePath = std::filesystem::path(COVER_CACHE_DIR) / wFilename;
-        if (IsCoverCacheServiceFile(cachePath) || !IsRegularNonEmptyFile(cachePath))
-            continue;
-
-        std::error_code sizeEc;
-        const uintmax_t fileSize = std::filesystem::file_size(cachePath, sizeEc);
-        const uintmax_t actualSize = sizeEc ? 0 : fileSize;
+        const uintmax_t actualSize = CoverCacheFileSize(cachePath);
         if (actualSize == 0)
             continue;
 
@@ -836,33 +1091,26 @@ static void EnforceCoverCacheLimitLocked()
         totalSize += pair.second.size;
     }
 
-    while (totalSize > COVER_CACHE_MAX_BYTES && !g_coverCacheIndex.empty()) {
-        auto oldest = std::min_element(g_coverCacheIndex.begin(), g_coverCacheIndex.end(),
-            [](const auto& a, const auto& b) {
-                if (a.second.created != b.second.created)
-                    return a.second.created < b.second.created;
-                return a.second.filename < b.second.filename;
-            });
+    if (totalSize <= COVER_CACHE_MAX_BYTES || !EnsureCoverCacheDirectory()) return;
 
-        if (oldest == g_coverCacheIndex.end())
-            break;
+    std::vector<decltype(g_coverCacheIndex)::iterator> oldestFirst;
+    oldestFirst.reserve(g_coverCacheIndex.size());
+    for (auto it = g_coverCacheIndex.begin(); it != g_coverCacheIndex.end(); ++it) oldestFirst.push_back(it);
+    std::sort(oldestFirst.begin(), oldestFirst.end(), [](const auto& a, const auto& b) {
+        if (a->second.created != b->second.created) return a->second.created < b->second.created;
+        return a->first < b->first;
+    });
 
-        const CoverCacheRecord record = oldest->second;
-        const std::filesystem::path cachePath = std::filesystem::path(COVER_CACHE_DIR) / record.filename;
-
-        std::error_code removeEc;
-        const bool removed = std::filesystem::remove(cachePath, removeEc);
-        if (removeEc) {
-            break;
+    for (const auto oldest : oldestFirst) {
+        if (totalSize <= COVER_CACHE_MAX_BYTES) break;
+        const auto cachePath = std::filesystem::path(COVER_CACHE_DIR) / oldest->first;
+        if (!DeleteFileW(cachePath.c_str())) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) continue;
         }
-
-        std::error_code existsEc;
-        const bool exists = std::filesystem::exists(cachePath, existsEc);
-        if (removed || (!exists && !existsEc)) {
-            totalSize = (record.size > totalSize) ? 0 : totalSize - record.size;
-            g_coverCacheIndex.erase(oldest);
-            g_coverCacheIndexDirty = true;
-        }
+        totalSize -= oldest->second.size;
+        g_coverCacheIndex.erase(oldest);
+        g_coverCacheIndexDirty = true;
     }
 }
 
@@ -873,22 +1121,12 @@ static void SynchronizeCoverCacheIndexWithDiskLocked()
 
     std::map<std::wstring, CoverCacheRecord> diskIndex;
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(COVER_CACHE_DIR, ec)) {
-        if (ec)
-            break;
-
-        std::error_code itemEc;
-        if (!entry.is_regular_file(itemEc) || itemEc)
-            continue;
-
-        if (IsCoverCacheServiceFile(entry.path()))
-            continue;
-
-        const uintmax_t size = entry.file_size(itemEc);
-        if (itemEc || size == 0)
-            continue;
-
-        const std::wstring filename = entry.path().filename().wstring();
+    for (std::filesystem::directory_iterator it(COVER_CACHE_DIR, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& path = it->path();
+        const std::wstring filename = path.filename().wstring();
+        if (!IsCoverCacheEntryName(filename)) continue;
+        const uintmax_t size = CoverCacheFileSize(path);
+        if (size == 0) continue;
         auto known = g_coverCacheIndex.find(filename);
 
         CoverCacheRecord record;
@@ -897,14 +1135,14 @@ static void SynchronizeCoverCacheIndexWithDiskLocked()
         }
         else {
             record.filename = filename;
-            record.created = GetFileCreationTimeOrNow(entry.path());
+            record.created = GetFileCreationTimeOrNow(path);
             g_coverCacheIndexDirty = true;
         }
 
         record.filename = filename;
 
         long long created = 0;
-        if (TryGetFileCreationTime(entry.path(), created) && record.created != created) {
+        if (TryGetFileCreationTime(path, created) && record.created != created) {
             record.created = created;
             g_coverCacheIndexDirty = true;
         }
@@ -916,6 +1154,7 @@ static void SynchronizeCoverCacheIndexWithDiskLocked()
         diskIndex[filename] = record;
     }
 
+    if (ec) return;
     if (diskIndex.size() != g_coverCacheIndex.size()) {
         g_coverCacheIndexDirty = true;
     }
@@ -959,31 +1198,38 @@ static void ClearCoverCacheFilesLocked()
 
 static void WriteCoverCacheIndexLocked()
 {
+    if (!EnsureCoverCacheDirectory()) return;
     const std::filesystem::path tempPath = std::filesystem::path(COVER_CACHE_DIR) / L"cache.dat.tmp";
     const std::filesystem::path indexPath = std::filesystem::path(COVER_CACHE_DIR) / L"cache.dat";
 
-    std::ofstream file(tempPath, std::ios::binary | std::ios::trunc);
-    if (!file.is_open())
-        return;
-
+    std::ostringstream contents;
     for (const auto& pair : g_coverCacheIndex) {
         const CoverCacheRecord& record = pair.second;
         if (record.filename.empty() || record.size == 0)
             continue;
 
-        file << wstring_to_utf8(record.filename) << '\t'
+        contents << wstring_to_utf8(record.filename) << '\t'
             << record.size << '\t'
             << record.created << '\n';
     }
+    if (!contents) return;
+    const auto data = contents.str();
+    if (data.size() > MAXDWORD) return;
 
-    file.close();
-
-    std::error_code ec;
-    std::filesystem::remove(indexPath, ec);
-    ec.clear();
-    std::filesystem::rename(tempPath, indexPath, ec);
-    if (!ec) {
+    DeleteFileW(tempPath.c_str());
+    const HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    const bool saved = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+        written == data.size() && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file) != FALSE;
+    if (saved && closed && MoveFileExW(tempPath.c_str(), indexPath.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         g_coverCacheIndexDirty = false;
+    }
+    else {
+        DeleteFileW(tempPath.c_str());
     }
 }
 
@@ -1019,7 +1265,7 @@ void ClearCoverCacheNow()
 
 static void UpdateCoverCacheRecord(const std::filesystem::path& cachePath, uintmax_t size)
 {
-    if (size == 0 || IsCoverCacheServiceFile(cachePath))
+    if (size == 0 || !IsCoverCacheEntryName(cachePath.filename().native()))
         return;
 
     std::lock_guard<std::mutex> lock(g_coverCacheIndexMutex);
@@ -1056,34 +1302,31 @@ static bool CopyFileOverwriteLocked(const std::filesystem::path& source,
     return !ec;
 }
 
-static bool TryLoadCoverFromCache(const std::wstring& trackName)
+static bool PublishCurrentTrackCover(const std::filesystem::path& source, const CoverLookupRequest& cover)
+{
+    std::lock_guard<std::mutex> lock(g_coverWorkMutex);
+    if (g_stopCoverArtwork.load() || cover.generation != g_playbackGeneration.load() ||
+        !(g_lastQueuedCover == cover)) return false;
+    return CopyFileOverwriteLocked(source, kCurrentTrackCoverFile);
+}
+
+static bool TryLoadCoverFromCache(const CoverLookupRequest& cover)
 {
     if (!EnsureCoverCacheDirectory())
         return false;
 
-    const std::filesystem::path cachePath = MakeCoverCachePath(trackName);
+    const std::filesystem::path cachePath = MakeCoverCachePath(cover.name);
     if (!IsRegularNonEmptyFile(cachePath))
         return false;
 
-    if (!CopyFileOverwriteLocked(cachePath, CURRENT_COVER_FILE))
-        return false;
-
-    return true;
+    return PublishCurrentTrackCover(cachePath, cover);
 }
 
-static void SaveDownloadedCoverToCache(const std::filesystem::path& downloadedPath,
-    const std::wstring& trackName)
+static bool SaveDownloadedCoverToCache(const std::filesystem::path& downloadedPath,
+    const std::filesystem::path& cachePath)
 {
-    if (!EnsureCoverCacheDirectory() || !IsRegularNonEmptyFile(downloadedPath))
-        return;
-
-    const std::filesystem::path cachePath = MakeCoverCachePath(trackName);
-
-    std::error_code ec;
-    std::filesystem::copy_file(downloadedPath, cachePath,
-        std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec)
-        return;
+    if (!IsRegularNonEmptyFile(downloadedPath) || !CopyFileOverwriteLocked(downloadedPath, cachePath))
+        return false;
 
     std::error_code sizeEc;
     const uintmax_t fileSize = std::filesystem::file_size(cachePath, sizeEc);
@@ -1101,10 +1344,11 @@ static void SaveDownloadedCoverToCache(const std::filesystem::path& downloadedPa
             WriteCoverCacheIndexLocked();
         }
     }
+    return true;
 }
 
 static bool DownloadCoverToCurrentAndCache(const std::wstring& imageUrl,
-    const std::wstring& trackName)
+    const CoverLookupRequest& cover)
 {
     if (!EnsureCoverCacheDirectory())
         return false;
@@ -1118,7 +1362,7 @@ static bool DownloadCoverToCurrentAndCache(const std::wstring& imageUrl,
     std::error_code ec;
     std::filesystem::remove(tempPath, ec);
 
-    if (download_file(imageUrl, tempPath.wstring(), 1000) != S_OK ||
+    if (download_file(imageUrl, tempPath.wstring(), 1000, cover.stationArtwork ? 1000000 : 0) != S_OK ||
         !IsRegularNonEmptyFile(tempPath)) {
         std::filesystem::remove(tempPath, ec);
         return false;
@@ -1131,14 +1375,290 @@ static bool DownloadCoverToCurrentAndCache(const std::wstring& imageUrl,
     }
     SDL_FreeSurface(surface);
 
-    if (!CopyFileOverwriteLocked(tempPath, CURRENT_COVER_FILE)) {
-        std::filesystem::remove(tempPath, ec);
-        return false;
+    bool published = false;
+    if (cover.stationArtwork) {
+        published = IsCurrentCoverRequest(cover) &&
+            SaveDownloadedCoverToCache(tempPath, MakeStationArtworkCachePath(cover.stationUrl));
+    }
+    else {
+        published = PublishCurrentTrackCover(tempPath, cover);
+        if (published) SaveDownloadedCoverToCache(tempPath, MakeCoverCachePath(cover.name));
+    }
+    std::filesystem::remove(tempPath, ec);
+    return published;
+}
+
+static std::filesystem::path StationThumbnailPath(const StationThumbnailRequest& request)
+{
+    // Preserve the existing on-disk key for previously downloaded thumbnails.
+    const wchar_t* kind = request.kind == StationThumbnailKind::ConfiguredLogo ? L"logo" :
+        request.kind == StationThumbnailKind::SearchedLogo ? L"bing" : L"track";
+    wchar_t filename[40] = {};
+    swprintf_s(filename, L"station-%ls-%016llx.thumb", kind,
+        static_cast<unsigned long long>(Fnv1a64Wide(request.source)));
+    return std::filesystem::path(COVER_CACHE_DIR) / filename;
+}
+
+static constexpr size_t kThumbnailPixelCount = kStationThumbnailSize * kStationThumbnailSize;
+static constexpr size_t kThumbnailBytes = kThumbnailPixelCount * sizeof(uint32_t);
+static std::mutex g_thumbnailFileMutex;
+
+static std::vector<uint32_t> ReadStationThumbnail(const std::filesystem::path& path)
+{
+    // Windows cannot replace the target while the thumbnail reader has it open.
+    std::lock_guard<std::mutex> lock(g_thumbnailFileMutex);
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file || file.tellg() != static_cast<std::streamoff>(kThumbnailBytes)) return {};
+    std::vector<uint32_t> pixels(kThumbnailPixelCount);
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(pixels.data()), kThumbnailBytes)) return {};
+    return pixels;
+}
+
+static void SaveStationThumbnail(const std::filesystem::path& path, const std::vector<uint32_t>& pixels)
+{
+    if (pixels.size() != kThumbnailPixelCount || !EnsureCoverCacheDirectory()) return;
+    const auto temp = std::filesystem::path(COVER_CACHE_DIR) /
+        (L"cover.tmp.station-thumb-" + std::to_wstring(GetCurrentThreadId()));
+    std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(pixels.data()), kThumbnailBytes);
+    file.close();
+    bool saved = false;
+    if (file) {
+        std::lock_guard<std::mutex> lock(g_thumbnailFileMutex);
+        saved = MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+    }
+    if (!saved) {
+        std::error_code ec;
+        std::filesystem::remove(temp, ec);
+        return;
+    }
+    UpdateCoverCacheRecord(path, kThumbnailBytes);
+    std::lock_guard<std::mutex> lock(g_coverCacheIndexMutex);
+    EnforceCoverCacheLimitLocked();
+}
+
+static std::vector<uint32_t> MakeStationThumbnail(const std::filesystem::path& path, bool logo)
+{
+    std::error_code ec;
+    const auto bytes = std::filesystem::file_size(path, ec);
+    if (ec || bytes == 0 || bytes > 8 * 1024 * 1024) return {};
+    Gdiplus::Bitmap source(path.c_str());
+    const int width = static_cast<int>(source.GetWidth());
+    const int height = static_cast<int>(source.GetHeight());
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return {};
+
+    constexpr int size = kStationThumbnailSize;
+    std::vector<uint32_t> pixels(kThumbnailPixelCount, 0);
+    {
+        Gdiplus::Bitmap target(size, size, size * sizeof(uint32_t), PixelFormat32bppARGB,
+            reinterpret_cast<BYTE*>(pixels.data()));
+        if (target.GetLastStatus() != Gdiplus::Ok) return {};
+        Gdiplus::Graphics graphics(&target);
+        graphics.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+        graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        Gdiplus::ImageAttributes attributes;
+        attributes.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        const int side = (std::min)(width, height);
+        const int destW = logo ? (std::max)(1, size * width / (std::max)(width, height)) : size;
+        const int destH = logo ? (std::max)(1, size * height / (std::max)(width, height)) : size;
+        const Gdiplus::Rect dest((size - destW) / 2, (size - destH) / 2, destW, destH);
+        if (graphics.DrawImage(&source, dest,
+            logo ? 0 : (width - side) / 2, logo ? 0 : (height - side) / 2,
+            logo ? width : side, logo ? height : side, Gdiplus::UnitPixel, &attributes) != Gdiplus::Ok) return {};
     }
 
-    SaveDownloadedCoverToCache(tempPath, trackName);
-    std::filesystem::remove(tempPath, ec);
-    return true;
+    constexpr int r = 9;
+    for (int y = 0; y < r; ++y) {
+        for (int x = 0; x < r; ++x) {
+            const float opacity = std::clamp(r + 0.5f - std::hypot(r - x - 0.5f, r - y - 0.5f), 0.0f, 1.0f);
+            for (int row : { y, size - 1 - y }) {
+                for (int column : { x, size - 1 - x }) {
+                    auto& pixel = pixels[static_cast<size_t>(row) * size + column];
+                    pixel = (pixel & 0x00FFFFFFu) | (static_cast<uint32_t>((pixel >> 24) * opacity + 0.5f) << 24);
+                }
+            }
+        }
+    }
+    return pixels;
+}
+
+std::string FindCachedStationArtwork(const std::wstring& stationUrl)
+{
+    if (stationUrl.empty()) return {};
+    const auto path = MakeStationArtworkCachePath(stationUrl);
+    if (IsRegularNonEmptyFile(path)) return path.string();
+
+    // Previous builds kept only one full-size station image without its URL.
+    const auto legacy = std::filesystem::path(COVER_CACHE_DIR) / L"cover.tmp.station-artwork";
+    if (!IsRegularNonEmptyFile(legacy)) return {};
+    const auto thumbnail = ReadStationThumbnail(StationThumbnailPath({ stationUrl, StationThumbnailKind::SearchedLogo }));
+    if (thumbnail.empty() || MakeStationThumbnail(legacy, true) != thumbnail) return {};
+    return SaveDownloadedCoverToCache(legacy, path) ? path.string() : std::string{};
+}
+
+static void PostStationThumbnail(StationThumbnailResult result)
+{
+    bool notify;
+    {
+        std::lock_guard<std::mutex> lock(g_coverWorkMutex);
+        if (g_stopCoverArtwork.load()) return;
+        if (!result.freshPlaybackArtwork) {
+            const auto job = std::find_if(g_stationThumbnailJobs.begin(), g_stationThumbnailJobs.end(),
+                [&](const StationThumbnailJob& entry) { return entry.request == result.request; });
+            if (job != g_stationThumbnailJobs.end()) {
+                if (job->wanted) job->phase = ThumbnailPhase::Ready;
+                else g_stationThumbnailJobs.erase(job);
+            }
+        }
+        notify = g_readyThumbnails.empty();
+        g_readyThumbnails.push_back(std::move(result));
+    }
+    if (notify) PostMessageW(g_coverArtworkWindow, WM_APP_STATION_THUMBNAIL, 0, 0);
+}
+
+static StationThumbnailRequest WaitForStationThumbnail(std::condition_variable& ready,
+    ThumbnailPhase pending, ThumbnailPhase running)
+{
+    std::unique_lock<std::mutex> lock(g_coverWorkMutex);
+    auto job = g_stationThumbnailJobs.end();
+    ready.wait(lock, [&] {
+        if (g_stopCoverArtwork.load()) return true;
+        job = std::find_if(g_stationThumbnailJobs.begin(), g_stationThumbnailJobs.end(),
+            [&](const StationThumbnailJob& entry) { return entry.wanted && entry.phase == pending; });
+        return job != g_stationThumbnailJobs.end();
+    });
+    if (g_stopCoverArtwork.load()) return {};
+    job->phase = running;
+    return job->request;
+}
+
+static void LoadCachedStationThumbnails()
+{
+    for (;;) {
+        auto request = WaitForStationThumbnail(g_thumbnailCacheWorkReady, ThumbnailPhase::Cache, ThumbnailPhase::Reading);
+        if (request.source.empty()) return;
+        const bool configuredLogo = request.kind == StationThumbnailKind::ConfiguredLogo;
+        const bool remoteLogo = configuredLogo && (_wcsnicmp(request.source.c_str(), L"https://", 8) == 0 ||
+            _wcsnicmp(request.source.c_str(), L"http://", 7) == 0);
+        std::vector<uint32_t> pixels;
+        if (!configuredLogo || remoteLogo) {
+            pixels = ReadStationThumbnail(StationThumbnailPath(request));
+        }
+        else if (request.source.rfind(L"\\\\", 0) != 0 && request.source.find(L"://") == std::wstring::npos) {
+            pixels = MakeStationThumbnail(request.source, true);
+        }
+        if (pixels.empty() && remoteLogo) {
+            {
+                std::lock_guard<std::mutex> lock(g_coverWorkMutex);
+                const auto job = std::find_if(g_stationThumbnailJobs.begin(), g_stationThumbnailJobs.end(),
+                    [&](const StationThumbnailJob& entry) { return entry.request == request; });
+                if (job == g_stationThumbnailJobs.end()) continue;
+                if (!job->wanted) {
+                    g_stationThumbnailJobs.erase(job);
+                    continue;
+                }
+                job->phase = ThumbnailPhase::Network;
+            }
+            g_stationLogoWorkReady.notify_one();
+        }
+        else {
+            PostStationThumbnail({ std::move(request), std::move(pixels) });
+        }
+    }
+}
+
+static void DownloadStationLogos()
+{
+    for (;;) {
+        auto request = WaitForStationThumbnail(g_stationLogoWorkReady, ThumbnailPhase::Network, ThumbnailPhase::Downloading);
+        if (request.source.empty()) return;
+        std::vector<uint32_t> pixels;
+        if (EnsureCoverCacheDirectory()) {
+            const auto temp = std::filesystem::path(COVER_CACHE_DIR) / L"cover.tmp.station-logo";
+            if (download_file(request.source, temp.wstring(), 2000, 2 * 1024 * 1024) == S_OK) {
+                pixels = MakeStationThumbnail(temp, true);
+                SaveStationThumbnail(StationThumbnailPath(request), pixels);
+            }
+            std::error_code ec;
+            std::filesystem::remove(temp, ec);
+        }
+        const bool retryable = pixels.empty();
+        PostStationThumbnail({ std::move(request), std::move(pixels), false, retryable });
+    }
+}
+
+static void LoadPlaybackArtwork()
+{
+    for (;;) {
+        CoverLookupRequest cover;
+        {
+            std::unique_lock<std::mutex> lock(g_coverWorkMutex);
+            g_coverWorkReady.wait(lock, [] { return g_stopCoverArtwork.load() || !g_pendingCover.name.empty(); });
+            if (g_stopCoverArtwork.load()) return;
+            cover = std::move(g_pendingCover);
+            g_pendingCover = {};
+        }
+        if (!IsCurrentCoverRequest(cover)) continue;
+
+        bool found = !cover.stationArtwork && TryLoadCoverFromCache(cover);
+        if (!found && !cover.stationArtwork && IsCurrentCoverRequest(cover)) {
+            const auto imageUrl = TryITunes(cover.name);
+            found = !imageUrl.empty() && is_image_url_valid(imageUrl) &&
+                IsCurrentCoverRequest(cover) && DownloadCoverToCurrentAndCache(imageUrl, cover);
+        }
+        if (!found && IsCurrentCoverRequest(cover)) {
+            std::string lastStationImage;
+            auto& lastImage = cover.stationArtwork ? lastStationImage : OldUrlImage;
+            found = TryImageSearch(cover.name, cover.stationArtwork, cover.stationArtwork ? 5 : 0,
+                [&] { return IsCurrentCoverRequest(cover); }, [&](const std::wstring& imageUrl) {
+                    return is_image_url_valid(imageUrl, cover.stationArtwork ? 0 : 35000) &&
+                        IsCurrentCoverRequest(cover) && DownloadCoverToCurrentAndCache(imageUrl, cover);
+                }, lastImage);
+        }
+        if (!found || g_stopCoverArtwork.load()) continue;
+
+        if (IsCurrentCoverRequest(cover)) {
+            PostMessageW(g_coverArtworkWindow, WM_APP_COVER_DOWNLOADED, cover.generation, cover.stationArtwork);
+        }
+
+        if (!cover.stationUrl.empty() && (!cover.stationArtwork || IsCurrentCoverRequest(cover))) {
+            const auto artworkPath = cover.stationArtwork ? MakeStationArtworkCachePath(cover.stationUrl) :
+                std::filesystem::path(kCurrentTrackCoverFile);
+            auto pixels = MakeStationThumbnail(artworkPath, cover.stationArtwork);
+            if (!pixels.empty() && (!cover.stationArtwork || IsCurrentCoverRequest(cover))) {
+                auto request = StationThumbnailRequest{ std::move(cover.stationUrl),
+                    cover.stationArtwork ? StationThumbnailKind::SearchedLogo : StationThumbnailKind::TrackCover };
+                SaveStationThumbnail(StationThumbnailPath(request), pixels);
+                PostStationThumbnail({ std::move(request), std::move(pixels), true });
+            }
+        }
+    }
+}
+
+void StartCoverArtworkWorkers()
+{
+    RemoveStaleCoverCacheTemps();
+    g_coverArtworkWindow = g_hMainWnd;
+    g_coverLookupWorker = std::thread(LoadPlaybackArtwork);
+    g_thumbnailCacheWorker = std::thread(LoadCachedStationThumbnails);
+    g_stationLogoWorker = std::thread(DownloadStationLogos);
+}
+
+void StopCoverArtworkWorkers()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_coverWorkMutex);
+        g_stopCoverArtwork.store(true);
+        g_pendingCover = {};
+        g_stationThumbnailJobs.clear();
+    }
+    g_coverWorkReady.notify_one();
+    g_thumbnailCacheWorkReady.notify_one();
+    g_stationLogoWorkReady.notify_one();
+    if (g_coverLookupWorker.joinable()) g_coverLookupWorker.join();
+    if (g_thumbnailCacheWorker.joinable()) g_thumbnailCacheWorker.join();
+    if (g_stationLogoWorker.joinable()) g_stationLogoWorker.join();
 }
 
 

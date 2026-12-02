@@ -2,15 +2,13 @@
 
 Готовые бинарные сборки лучше публиковать через GitHub Releases, а не хранить в репозитории.
 
-## Перед сборкой
+## Перед публикацией
 
 1. Соберите `Release|x64`.
-2. Запустите `Start_IRPFFmpeg.exe` из `x64\Release`.
-3. Проверьте воспроизведение хотя бы одной станции.
-4. Проверьте старт без Visual Studio.
-5. Проверьте запись короткого фрагмента в MP3.
-6. Проверьте запись короткого фрагмента в FLAC, если менялась логика записи.
-7. Проверьте, что приложение стартует после удаления `app.dat`.
+2. Сверьте версию в главном окне, About, ресурсах обоих EXE, имени архива и тексте релиза.
+3. Вручную проверьте запуск без Visual Studio через `Start_IRPFFmpeg.exe`, воспроизведение радио и локального трека, запись MP3 и, если затронута запись, FLAC.
+4. Обновите скриншоты обычного режима, обоих вариантов компактного режима и окон настроек и эквалайзера. Проверьте ссылки в обоих README и убедитесь, что снимки не показывают личные данные.
+5. Проверьте запуск без `app.dat` в отдельной тестовой папке. Не удаляйте рабочий файл настроек.
 
 ## Схема assets
 
@@ -58,6 +56,8 @@ IRPFFmpeg-vX.Y.Z-project-win-x64.zip
   README.md
   README_RU.md
   CHANGELOG.md
+  playlist.m3u
+  app.dat
   Language/
     english.lng
     russian.lng
@@ -69,11 +69,7 @@ IRPFFmpeg-vX.Y.Z-project-win-x64.zip
     USER_GUIDE.md
 ```
 
-Опционально можно добавить `playlist.m3u`, только если это намеренно подготовленный публичный стартовый плейлист. Не добавляйте личные рабочие плейлисты.
-
-Обычно не добавляйте `app.dat`: приложение должно стартовать и после удаления этого файла. Если `app.dat` все же нужен как стартовое состояние, перед публикацией проверьте, что в нем нет личных или тестовых данных.
-
-Начиная с `v1.2.1`, по решению владельца релиза в project-архивы намеренно включаются подготовленные `playlist.m3u` и `app.dat` как стартовый плейлист и состояние приложения.
+Начиная с `v1.2.1`, в project-архив включаются специально подготовленные стартовые `playlist.m3u` и `app.dat`. Не копируйте рабочие экземпляры: в них могут быть личные станции, пути к добавленным M3U и музыкальным папкам, последняя станция и сведения о прослушанных треках. При обновлении существующей установки пользователь должен сохранить свои файлы, а не заменить их стартовыми.
 
 Не добавляйте в project-архив `heap_dll` и сторонние DLL.
 
@@ -166,7 +162,7 @@ Download the archive with the required libraries:
 
 For a new installation, download the support archive from the link above and `IRPFFmpeg-vX.Y.Z-project-win-x64.zip` from the Assets section of this release. Extract both archives into the same folder, then run `Start_IRPFFmpeg.exe`.
 
-To update an existing installation that already contains `heap_dll`, extract only the project archive over the current folder.
+To update an installation that already has `heap_dll`, close the player and extract only the project archive. Back up your existing `app.dat` and `playlist.m3u` and skip replacing them.
 
 ### Requirements
 - Windows 10/11 x64.

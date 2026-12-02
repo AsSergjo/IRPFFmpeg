@@ -39,6 +39,11 @@ extern "C" {
 
 #define WM_APP_PLAYBACK_ERROR (WM_APP + 2)
 #define WM_APP_UPDATE_COVER (WM_APP + 4)
+
+void DrawMainCoverTrackLabels(SDL_Renderer* renderer, int width, int height);
+bool DrawMainCoverPlaceholder(SDL_Renderer* renderer, int width, int height);
+void ReleaseMainCoverTrackLabels();
+bool DrawMainCoverOutline(SDL_Renderer* renderer, int width, int height, int radius);
 // -------------------------------
 // Constants
 // -------------------------------
@@ -53,15 +58,12 @@ extern std::atomic_bool g_quit_flag;
 extern std::atomic_bool g_suppressFfmpegDecoderLog;
 extern std::atomic_bool g_audioStreamInfoAllowed;
 extern std::atomic_bool g_enableDebugLogFile;//включить логирование в файл debug.log
-extern std::string current_track;
 extern std::string current_metadata;
 extern std::mutex metadata_mutex;
 extern std::mutex g_coverFileMutex;
 extern std::atomic<int> metadata_interval;
 extern std::atomic<time_t> last_metadata_update;
-extern std::vector<std::wstring> vec_url;
 // Global variables for track history
-extern std::vector<std::string> track_history;
 extern const int MAX_HISTORY_SIZE;
 extern std::atomic<int> total_tracks_played;
 
@@ -107,9 +109,6 @@ extern std::thread showcqt_thread;
 
 extern std::thread g_playbackControlThread;
 
-extern std::thread g_imageUrlThread;
-extern std::atomic<bool> g_bIsImageUrlThreadRunning;
-extern CRITICAL_SECTION g_url_vec_cs;
 extern bool rec_is_flac;
 // -------------------------------
 // Global UI Handles
@@ -125,11 +124,15 @@ extern HWND g_hLabelVolume, g_hLabelTreble;
 constexpr int SHOWCQT_WIDTH = 560;
 constexpr int SHOWCQT_HEIGHT = 220;
 constexpr int SHOWCQT_FPS = 60;
-extern const int alwaysVisibleExtent;
-extern const int maxVisibleExtent;
 
 // -------------------------------
 #define WM_APP_METADATA_UPDATED (WM_APP + 1)
+struct TrackMetadataPayload {
+    std::wstring text;
+    std::wstring stationUrl;
+    StationTrack track;
+    bool appendHistory = false;
+};
 #define WM_APP_COVER_RESTORE_AFTER_UAC (WM_APP + 9)
 #define WM_APP_PLAYLIST_NAME_RESOLVED (WM_APP + 10)
 #define WM_APP_FFMPEG_STATUS (WM_APP + 11)
@@ -145,6 +148,10 @@ extern const int maxVisibleExtent;
 #define WM_APP_ENSURE_FOREGROUND (WM_APP + 17)
 #define WM_APP_LUFS_NORMALIZER_STATUS (WM_APP + 18)
 #define WM_APP_COMPACT_SPECTRUM_DRAG (WM_APP + 19)
+#define WM_APP_STATION_THUMBNAIL (WM_APP + 20)
+#define WM_APP_STATION_ARTWORK_DUE (WM_APP + 21)
+#define WM_APP_RECORDING_STATE_CHANGED (WM_APP + 22)
+#define WM_APP_STATION_PLAYLIST_LOADED (WM_APP + 26)
 
 constexpr WPARAM kCompactSpectrumDragBegin = 1;
 constexpr WPARAM kCompactSpectrumDragMove = 2;

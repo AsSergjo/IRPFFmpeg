@@ -10,7 +10,8 @@ struct FinalLimiterActivity {
 
 void ResetRealtimeAudioDspState();
 void AnalyzeLufsGainNormalizer(const float* buffer, size_t frames, int channels, int sample_rate);
-void ApplyLufsGainNormalizer(float* buffer, size_t frames, int channels, int sample_rate);
+void ApplyLufsGainNormalizer(float* buffer, size_t frames, int channels, int sample_rate,
+    unsigned long playbackGeneration);
 void RemoveDCOffset(float* buffer, size_t frames, int channels, int sample_rate);
 void ProcessSpeechIntelligibilityCompressor(float* buffer, size_t frames, int channels, int sample_rate);
 void ProcessDeepBass(float* buffer, size_t frames, int channels, int sample_rate, float amount);

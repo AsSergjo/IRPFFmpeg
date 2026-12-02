@@ -19,7 +19,7 @@ void CompactModeConfigure(
     HWND hDlg,
     HWND hSpectrumHost,
     HFONT hTitleFont,
-    HFONT hIconFont,
+    int iconHeight,
     const CompactModeCallbacks& callbacks);
 
 bool CompactModeIsActive();

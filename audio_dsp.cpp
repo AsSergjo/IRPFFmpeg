@@ -422,7 +422,7 @@ void PostLimiterGainRiderStatus(const FinalLimiterActivity& activity, int total_
     }
 }
 
-void PostLufsGainNormalizerStatus()
+void PostLufsGainNormalizerStatus(unsigned long playbackGeneration)
 {
     if (!g_hMainWnd) {
         return;
@@ -443,7 +443,7 @@ void PostLufsGainNormalizerStatus()
     swprintf_s(text, L"LG %c%.1f", gain_db < 0.0f ? L'\u2212' : L'+', std::fabs(gain_db));
 
     auto* payload = new std::wstring(text);
-    if (!PostMessageW(g_hMainWnd, WM_APP_LUFS_NORMALIZER_STATUS, 0, reinterpret_cast<LPARAM>(payload))) {
+    if (!PostMessageW(g_hMainWnd, WM_APP_LUFS_NORMALIZER_STATUS, playbackGeneration, reinterpret_cast<LPARAM>(payload))) {
         delete payload;
     }
 }
@@ -504,7 +504,8 @@ void AnalyzeLufsGainNormalizer(const float* buffer, size_t frames, int channels,
 
 }
 
-void ApplyLufsGainNormalizer(float* buffer, size_t frames, int channels, int sample_rate)
+void ApplyLufsGainNormalizer(float* buffer, size_t frames, int channels, int sample_rate,
+    unsigned long playbackGeneration)
 {
     if (!buffer || frames == 0 || channels <= 0 || sample_rate <= 0) {
         return;
@@ -582,7 +583,7 @@ void ApplyLufsGainNormalizer(float* buffer, size_t frames, int channels, int sam
         gain += gain_step;
     }
 
-    PostLufsGainNormalizerStatus();
+    PostLufsGainNormalizerStatus(playbackGeneration);
 }
 
 void RemoveDCOffset(float* buffer, size_t frames, int channels, int sample_rate)

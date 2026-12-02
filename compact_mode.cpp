@@ -1,6 +1,7 @@
 #include "compact_mode.h"
 #include "resource.h"
 #include "util.h"
+#include "ui_icons.h"
 
 #include <windowsx.h>
 #include <commctrl.h>
@@ -12,21 +13,19 @@
 #pragma comment(lib, "dwmapi.lib")
 
 static constexpr int kCompactClientWidth = 420;
-static constexpr int kCompactClientHeight = 150;
 static constexpr int kCompactBottomBarHeight = 30;
-static constexpr int kCompactWithoutSpectrumClientHeight = kCompactBottomBarHeight;
+static constexpr int kCompactWithoutSpectrumClientHeight = kCompactBottomBarHeight + 4;
 static constexpr int kCompactMinClientWidth = 330;
-static constexpr int kCompactMinClientHeight = 118;
 static constexpr int kCompactElapsedPaddingPx = 2;
 static constexpr int kCompactElapsedDividerGapPx = 4;
-static constexpr wchar_t kCompactElapsedDividerGlyph[] = L"\uE76C";
+static constexpr wchar_t kCompactElapsedDividerGlyph = L'\uE76C';
 static constexpr UINT kTitleScrollTimerMs = 30;
 static constexpr ULONGLONG kTitleScrollPauseMs = 3000;
 static constexpr int kTitleScrollEndPaddingPx = 2;
 static constexpr int kTitleScrollStartOvershootPx = -3;
 static constexpr DWORD kDwmWindowCornerPreferenceAttribute = 33; // DWMWA_WINDOW_CORNER_PREFERENCE
 static constexpr int kDwmCornerDefault = 0; // DWMWCP_DEFAULT
-static constexpr int kDwmCornerDoNotRound = 1; // DWMWCP_DONOTROUND
+static constexpr int kDwmCornerRound = 2; // DWMWCP_ROUND
 
 enum class CompactViewMode {
     Normal,
@@ -53,6 +52,7 @@ static bool g_normalWindowPlacementSaved = false;
 static bool g_normalWindowWasTopmost = false;
 static bool g_compactAlwaysOnTop = true;
 static bool g_compactWithoutSpectrum = false;
+static int g_normalSpectrumHeight = 124;
 static bool g_compactPositionSaved = false;
 static POINT g_compactPosition = {};
 static HWND g_hSpectrumHost = nullptr;
@@ -60,8 +60,7 @@ static HWND g_hCompactTitle = nullptr;
 static HWND g_hCompactPreviousButton = nullptr;
 static HWND g_hCompactRestoreButton = nullptr;
 static HFONT g_hTitleFont = nullptr;
-static HFONT g_hIconFont = nullptr;
-static HFONT g_hElapsedDividerFont = nullptr;
+static int g_compactIconHeight = 16;
 static CompactModeCallbacks g_callbacks;
 static std::vector<ControlLayoutSnapshot> g_normalControlLayout;
 static int g_compactTitleScrollPosPx = 0;
@@ -104,7 +103,7 @@ static void SetCompactDwmShadow(HWND hDlg, bool enable)
         &policy,
         sizeof(policy));
 
-    const int cornerPreference = enable ? kDwmCornerDoNotRound : kDwmCornerDefault;
+    const int cornerPreference = enable ? kDwmCornerRound : kDwmCornerDefault;
     DwmSetWindowAttribute(
         hDlg,
         kDwmWindowCornerPreferenceAttribute,
@@ -211,10 +210,6 @@ static LRESULT CALLBACK CompactTitleSubclassProc(
         break;
 
     case WM_NCDESTROY:
-        if (g_hElapsedDividerFont) {
-            DeleteObject(g_hElapsedDividerFont);
-            g_hElapsedDividerFont = nullptr;
-        }
         RemoveWindowSubclass(hWnd, CompactTitleSubclassProc, subclassId);
         break;
     }
@@ -294,27 +289,9 @@ static std::wstring GetCompactTitleText()
     return std::wstring();
 }
 
-static HFONT GetCompactIconFont()
+static int GetCompactElapsedDividerHeight()
 {
-    return g_hIconFont
-        ? g_hIconFont
-        : reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-}
-
-static HFONT GetCompactElapsedDividerFont()
-{
-    if (!g_hElapsedDividerFont && g_hIconFont) {
-        LOGFONTW lf = {};
-        if (GetObjectW(g_hIconFont, sizeof(lf), &lf)) {
-            lf.lfHeight = MulDiv(lf.lfHeight, 60, 100);
-            if (lf.lfHeight == 0) {
-                lf.lfHeight = 1;
-            }
-            g_hElapsedDividerFont = CreateFontIndirectW(&lf);
-        }
-    }
-
-    return g_hElapsedDividerFont ? g_hElapsedDividerFont : GetCompactIconFont();
+    return (std::max)(1, MulDiv(g_compactIconHeight, 60, 100));
 }
 
 static std::wstring GetCompactElapsedText()
@@ -348,10 +325,7 @@ static int GetCompactElapsedAreaWidthPx(HDC hdc, const std::wstring& elapsed)
 
 static int GetCompactElapsedDividerWidthPx(HDC hdc)
 {
-    HFONT hOldFont = reinterpret_cast<HFONT>(SelectObject(hdc, GetCompactElapsedDividerFont()));
-    const int dividerWidth = MeasureTextWidthPx(hdc, kCompactElapsedDividerGlyph);
-    SelectObject(hdc, hOldFont);
-    return dividerWidth;
+    return MeasureUiIconWidth(hdc, kCompactElapsedDividerGlyph, GetCompactElapsedDividerHeight());
 }
 
 static RECT GetCompactScrollingTitleRect(
@@ -392,7 +366,18 @@ static void SaveNormalControlLayout(HWND hDlg)
     static const int kControlIds[] = {
         IDC_STATIC_IMG,
         IDC_STATIC_SDL,
+        IDC_MAIN_LIST_TABS,
         IDC_LIST_URL,
+        IDC_PLAYLIST_LIST,
+        IDC_PLAYLIST_ADD,
+        IDC_PLAYLIST_BACK,
+        IDC_PLAYLIST_REFRESH,
+        IDC_PLAYLIST_LABEL,
+        IDC_FOLDER_LIST,
+        IDC_FOLDER_ADD,
+        IDC_FOLDER_BACK,
+        IDC_FOLDER_REFRESH,
+        IDC_FOLDER_LABEL,
         IDC_STATIC_NOW_PLAYING_BAR,
         IDC_LIST2,
         IDC_BUTTON_PP,
@@ -456,9 +441,6 @@ static void EnsureCompactControls(HWND hDlg)
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BUTTON_COMPACT_RESTORE)),
             hInstance,
             nullptr);
-        if (g_hCompactRestoreButton && g_hIconFont) {
-            SendMessageW(g_hCompactRestoreButton, WM_SETFONT, reinterpret_cast<WPARAM>(g_hIconFont), FALSE);
-        }
         if (g_hCompactRestoreButton) {
             SetWindowSubclass(g_hCompactRestoreButton, CompactButtonSubclassProc, 1, 0);
         }
@@ -475,9 +457,6 @@ static void EnsureCompactControls(HWND hDlg)
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BUTTON_COMPACT_PREVIOUS)),
             hInstance,
             nullptr);
-        if (g_hCompactPreviousButton && g_hIconFont) {
-            SendMessageW(g_hCompactPreviousButton, WM_SETFONT, reinterpret_cast<WPARAM>(g_hIconFont), FALSE);
-        }
         if (g_hCompactPreviousButton) {
             SetWindowSubclass(g_hCompactPreviousButton, CompactButtonSubclassProc, 1, 0);
         }
@@ -515,12 +494,19 @@ static void ClampWindowToWorkArea(int& x, int& y, int width, int height)
     }
 }
 
+static int GetCompactClientHeight()
+{
+    return g_compactWithoutSpectrum
+        ? kCompactWithoutSpectrumClientHeight
+        : g_normalSpectrumHeight + kCompactBottomBarHeight;
+}
+
 static SIZE GetWindowSizeForClient(HWND hDlg, int clientWidth, int clientHeight)
 {
     RECT rc = { 0, 0, clientWidth, clientHeight };
     DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hDlg, GWL_STYLE));
     DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hDlg, GWL_EXSTYLE));
-    AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+    AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, GetDpiForWindow(hDlg));
 
     SIZE size = {};
     size.cx = rc.right - rc.left;
@@ -627,11 +613,7 @@ static void DrawCompactTitle(HWND hWnd, HDC hdc)
     RECT dividerRc = localRc;
     dividerRc.left = localRc.left + elapsedAreaWidth + kCompactElapsedDividerGapPx;
     dividerRc.right = dividerRc.left + dividerWidth;
-    HFONT hPreviousFont = reinterpret_cast<HFONT>(SelectObject(memDC, GetCompactElapsedDividerFont()));
-    SetTextColor(memDC, RGB(112, 121, 133));
-    DrawTextW(memDC, kCompactElapsedDividerGlyph, -1, &dividerRc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(memDC, hPreviousFont);
+    DrawUiIcon(memDC, dividerRc, kCompactElapsedDividerGlyph, GetCompactElapsedDividerHeight(), RGB(112, 121, 133));
 
     RECT textRc = GetCompactScrollingTitleRect(localRc, elapsedAreaWidth, dividerWidth);
     SetTextColor(memDC, RGB(10, 18, 32));
@@ -666,16 +648,16 @@ static void DrawCompactTitle(HWND hWnd, HDC hdc)
     DeleteDC(memDC);
 }
 
-static const wchar_t* GetCompactButtonGlyph(UINT controlId)
+static wchar_t GetCompactButtonGlyph(UINT controlId)
 {
     switch (controlId)
     {
     case IDC_BUTTON_COMPACT_PREVIOUS:
-        return L"\uE8EE";
+        return L'\uE8EE';
     case IDC_BUTTON_COMPACT_RESTORE:
-        return L"\uE8A7";
+        return L'\uE8A7';
     default:
-        return L"";
+        return L'\0';
     }
 }
 
@@ -719,47 +701,21 @@ static void DrawCompactIconButton(LPDRAWITEMSTRUCT pDIS)
         DeleteObject(hPen);
     }
 
-    HFONT hDrawFont = g_hIconFont;
-    HFONT hSmallIconFont = nullptr;
-    if (g_hIconFont) {
-        LOGFONTW lf = {};
-        if (GetObjectW(g_hIconFont, sizeof(lf), &lf)) {
-            lf.lfHeight = -MulDiv(13, GetDeviceCaps(pDIS->hDC, LOGPIXELSY), 72);
-            hSmallIconFont = CreateFontIndirectW(&lf);
-            if (hSmallIconFont) {
-                hDrawFont = hSmallIconFont;
-            }
-        }
-    }
-
-    HFONT hOldFont = reinterpret_cast<HFONT>(SelectObject(
-        pDIS->hDC,
-        hDrawFont ? hDrawFont : GetStockObject(DEFAULT_GUI_FONT)));
-    SetTextColor(pDIS->hDC, pressed ? RGB(18, 24, 32) : RGB(40, 47, 58));
-    SetBkMode(pDIS->hDC, TRANSPARENT);
-    DrawTextW(pDIS->hDC, GetCompactButtonGlyph(pDIS->CtlID), -1, &rcButton,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(pDIS->hDC, hOldFont);
-    if (hSmallIconFont) {
-        DeleteObject(hSmallIconFont);
-    }
-
+    DrawUiIcon(pDIS->hDC, rcButton, GetCompactButtonGlyph(pDIS->CtlID),
+        MulDiv(13, GetDeviceCaps(pDIS->hDC, LOGPIXELSY), 72),
+        pressed ? RGB(18, 24, 32) : RGB(40, 47, 58));
 }
 
 void CompactModeConfigure(
     HWND,
     HWND hSpectrumHost,
     HFONT hTitleFont,
-    HFONT hIconFont,
+    int iconHeight,
     const CompactModeCallbacks& callbacks)
 {
     g_hSpectrumHost = hSpectrumHost;
     g_hTitleFont = hTitleFont;
-    if (g_hIconFont != hIconFont && g_hElapsedDividerFont) {
-        DeleteObject(g_hElapsedDividerFont);
-        g_hElapsedDividerFont = nullptr;
-    }
-    g_hIconFont = hIconFont;
+    g_compactIconHeight = iconHeight;
     g_callbacks = callbacks;
 }
 
@@ -781,10 +737,8 @@ void CompactModeLayout(HWND hDlg)
     const int clientHeight = (std::max)(1, static_cast<int>(rcClient.bottom - rcClient.top));
     const int bottomHeight = g_compactWithoutSpectrum
         ? clientHeight
-        : (std::min)(kCompactBottomBarHeight, (std::max)(24, clientHeight / 3));
-    const int spectrumHeight = g_compactWithoutSpectrum
-        ? 0
-        : (std::max)(48, clientHeight - bottomHeight);
+        : (std::min)(kCompactBottomBarHeight, clientHeight);
+    const int spectrumHeight = clientHeight - bottomHeight;
     const int buttonSize = (std::min)(34, (std::max)(26, bottomHeight - 4));
     const int buttonMargin = 3;
     const int buttonGap = 2;
@@ -964,10 +918,7 @@ bool CompactModeHandleGetMinMaxInfo(HWND hDlg, LPARAM lParam)
 
     MINMAXINFO* minMax = reinterpret_cast<MINMAXINFO*>(lParam);
     if (minMax) {
-        const int minClientHeight = g_compactWithoutSpectrum
-            ? kCompactWithoutSpectrumClientHeight
-            : kCompactMinClientHeight;
-        SIZE minSize = GetWindowSizeForClient(hDlg, kCompactMinClientWidth, minClientHeight);
+        SIZE minSize = GetWindowSizeForClient(hDlg, kCompactMinClientWidth, GetCompactClientHeight());
         minMax->ptMinTrackSize.x = minSize.cx;
         minMax->ptMinTrackSize.y = minSize.cy;
     }
@@ -1036,6 +987,10 @@ void CompactModeEnter(HWND hDlg)
     }
 
     SaveNormalControlLayout(hDlg);
+    RECT spectrum = {};
+    if (g_hSpectrumHost && GetClientRect(g_hSpectrumHost, &spectrum) && spectrum.bottom > spectrum.top) {
+        g_normalSpectrumHeight = spectrum.bottom - spectrum.top;
+    }
     EnsureCompactControls(hDlg);
 
     g_normalWindowPlacement.length = sizeof(g_normalWindowPlacement);
@@ -1072,15 +1027,13 @@ void CompactModeEnter(HWND hDlg)
 
     RECT rcWindow = {};
     GetWindowRect(hDlg, &rcWindow);
-    const int compactClientHeight = g_compactWithoutSpectrum
-        ? kCompactWithoutSpectrumClientHeight
-        : kCompactClientHeight;
-    SIZE compactWindowSize = GetWindowSizeForClient(hDlg, kCompactClientWidth, compactClientHeight);
+    SIZE compactWindowSize = GetWindowSizeForClient(hDlg, kCompactClientWidth, GetCompactClientHeight());
     int x = g_compactPositionSaved ? g_compactPosition.x : rcWindow.left;
     int y = g_compactPositionSaved ? g_compactPosition.y : rcWindow.top;
     ClampWindowToWorkArea(x, y, compactWindowSize.cx, compactWindowSize.cy);
 
     g_viewMode = CompactViewMode::Compact;
+    SetShowCQTCompactMode(true);
     SetShowCQTProcessingEnabled(!g_compactWithoutSpectrum);
     ResetCompactTitleScroll(std::wstring());
 
@@ -1122,6 +1075,7 @@ void CompactModeExit(HWND hDlg)
     }
 
     g_viewMode = CompactViewMode::Normal;
+    SetShowCQTCompactMode(false);
     SetShowCQTProcessingEnabled(true);
     SetCompactDwmShadow(hDlg, false);
 
@@ -1140,12 +1094,10 @@ void CompactModeExit(HWND hDlg)
         const int height = snapshot.rect.bottom - snapshot.rect.top;
         MoveWindow(hControl, snapshot.rect.left, snapshot.rect.top, width, height, FALSE);
 
-        bool shouldShow = snapshot.visible;
-        if (snapshot.id == IDC_STATIC_IMG && hasCoverRenderer) {
-            shouldShow = false;
-        }
+        const bool shouldShow = snapshot.id == IDC_STATIC_IMG ? !hasCoverRenderer : snapshot.visible;
         ShowWindow(hControl, shouldShow ? SW_SHOW : SW_HIDE);
     }
+    g_normalControlLayout.clear();
 
     if (g_normalWindowPlacementSaved) {
         g_normalWindowPlacement.length = sizeof(g_normalWindowPlacement);
@@ -1194,10 +1146,7 @@ void CompactModeSetWithoutSpectrum(HWND hDlg, bool enabled)
         return;
     }
 
-    const int compactClientHeight = g_compactWithoutSpectrum
-        ? kCompactWithoutSpectrumClientHeight
-        : kCompactClientHeight;
-    SIZE compactWindowSize = GetWindowSizeForClient(hDlg, kCompactClientWidth, compactClientHeight);
+    SIZE compactWindowSize = GetWindowSizeForClient(hDlg, kCompactClientWidth, GetCompactClientHeight());
     int x = rcWindow.left;
     int y = rcWindow.top;
     ClampWindowToWorkArea(x, y, compactWindowSize.cx, compactWindowSize.cy);

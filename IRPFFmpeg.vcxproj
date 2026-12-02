@@ -74,11 +74,11 @@
     <VcpkgApplocalDeps>false</VcpkgApplocalDeps>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <IncludePath>D:\Code\ffmpeg-dev\include;c:\dev\vcpkg\installed\x64-windows\include\SDL2\;$(IncludePath)</IncludePath>
+    <IncludePath>D:\Code\ffmpeg-dev\include;c:\dev\vcpkg\installed\x64-windows\include;c:\dev\vcpkg\installed\x64-windows\include\SDL2\;$(IncludePath)</IncludePath>
     <FfmpegBinDir>D:\Code\ffmpeg-dev\bin</FfmpegBinDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <IncludePath>D:\Code\ffmpeg-dev\include;c:\dev\vcpkg\installed\x64-windows\include\SDL2\;$(IncludePath)</IncludePath>
+    <IncludePath>D:\Code\ffmpeg-dev\include;c:\dev\vcpkg\installed\x64-windows\include;c:\dev\vcpkg\installed\x64-windows\include\SDL2\;$(IncludePath)</IncludePath>
     <FfmpegBinDir>D:\Code\ffmpeg-dev\bin</FfmpegBinDir>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
@@ -122,7 +122,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>D:\Code\ffmpeg-dev\lib;C:\dev\vcpkg\installed\x64-windows\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <DelayLoadDLLs>%(DelayLoadDLLs)</DelayLoadDLLs>
-      <AdditionalDependencies>avutil.lib;avformat.lib;avcodec.lib;avfilter.lib;avdevice.lib;swresample.lib;swscale.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>avutil.lib;avformat.lib;avcodec.lib;avfilter.lib;avdevice.lib;swresample.lib;swscale.lib;SDL2.lib;SDL2_image.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -141,11 +141,12 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>D:\Code\ffmpeg-dev\lib;C:\dev\vcpkg\installed\x64-windows\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <DelayLoadDLLs>%(DelayLoadDLLs)</DelayLoadDLLs>
-      <AdditionalDependencies>avutil.lib;avformat.lib;avcodec.lib;avfilter.lib;avdevice.lib;swresample.lib;swscale.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>avutil.lib;avformat.lib;avcodec.lib;avfilter.lib;avdevice.lib;swresample.lib;swscale.lib;SDL2.lib;SDL2_image.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="audio_dsp.h" />
+    <ClInclude Include="local_play.h" />
     <ClInclude Include="compact_mode.h" />
     <ClInclude Include="cover_art.h" />
     <ClInclude Include="eq_window.h" />
@@ -157,9 +158,11 @@
     <ClInclude Include="Resource.h" />
     <ClInclude Include="targetver.h" />
     <ClInclude Include="util.h" />
+    <ClInclude Include="ui_icons.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="audio_dsp.cpp" />
+    <ClCompile Include="local_play.cpp" />
     <ClCompile Include="compact_mode.cpp" />
     <ClCompile Include="cover_art.cpp" />
     <ClCompile Include="eq_window.cpp" />
@@ -168,6 +171,7 @@
     <ClCompile Include="language_manager.cpp" />
     <ClCompile Include="metadata_decode.cpp" />
     <ClCompile Include="util.cpp" />
+    <ClCompile Include="ui_icons.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="IRPFFmpeg.rc" />

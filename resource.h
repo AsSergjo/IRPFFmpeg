@@ -13,6 +13,7 @@
 #define IDR_MAINFRAME                   128
 #define IDR_CONTEXT_MENU                130
 #define IDD_DIALOG_SETTING              131
+#define IDD_LOCAL_COVER                 132
 #define IDC_STATIC_IMG                  1000
 #define IDC_STATIC_SDL                  1001
 #define IDC_LIST_URL                    1002
@@ -52,6 +53,27 @@
 #define IDC_BUTTON_VOLUME               1040
 #define IDC_BUTTON_EQ                   1041
 #define IDC_CHECK_COMPACT_WITHOUT_SPECTRUM 1042
+#define IDC_STATIC_SPECTRUM_STYLE       1043
+#define IDC_COMBO_SPECTRUM_STYLE        1044
+#define IDC_MAIN_LIST_TABS              1045
+#define IDC_FOLDER_LIST                 1046
+#define IDC_FOLDER_ADD                  1047
+#define IDC_FOLDER_BACK                 1048
+#define IDC_FOLDER_REFRESH              1049
+#define IDC_FOLDER_LABEL                1050
+#define IDC_LOCAL_COVER_IMAGE           1051
+#define IDC_LOCAL_COVER_TRACK           1052
+#define IDC_LOCAL_COVER_FILE            1053
+#define IDC_LOCAL_COVER_STATUS          1054
+#define IDC_LOCAL_COVER_ARTIST          1055
+#define IDC_LOCAL_COVER_PREV            1056
+#define IDC_LOCAL_COVER_NEXT            1057
+#define IDC_LOCAL_COVER_VARIANT         1058
+#define IDC_PLAYLIST_LIST               1059
+#define IDC_PLAYLIST_ADD                1060
+#define IDC_PLAYLIST_BACK               1061
+#define IDC_PLAYLIST_REFRESH            1062
+#define IDC_PLAYLIST_LABEL              1063
 #define ID_LISTBOX_COPY                 32771
 #define ID_LIST_URL_DELETE_STATION      32772
 #define ID_LIST_URL_ADD_STATION         32773
@@ -64,9 +86,9 @@
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NO_MFC                     1
-#define _APS_NEXT_RESOURCE_VALUE        132
+#define _APS_NEXT_RESOURCE_VALUE        133
 #define _APS_NEXT_COMMAND_VALUE         32777
-#define _APS_NEXT_CONTROL_VALUE         1043
+#define _APS_NEXT_CONTROL_VALUE         1064
 #define _APS_NEXT_SYMED_VALUE           110
 #endif
 #endif

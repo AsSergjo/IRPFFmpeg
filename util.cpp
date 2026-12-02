@@ -1,5 +1,7 @@
 #include "util.h"
 #include "audio_dsp.h"
+#include "local_play.h"
+#include "cover_art.h"
 #include "eq_window.h"
 #include "IRPFFmpeg.h"
 #include "file_recording.h"
@@ -23,9 +25,12 @@
 #include <regex>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cwctype>
 #include <commctrl.h>
+#include <gdiplus.h>
 #include <chrono>
+#include <utility>
 
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "avrt.lib")
@@ -39,8 +44,34 @@ static SDL_Window* gWindow = NULL;
 static SDL_Renderer* gRenderer = NULL;
 static SDL_Texture* gTexture = NULL;
 static SDL_Rect gCoverContentRect = { 0, 0, 0, 0 };
-static const wchar_t* CURRENT_COVER_FILE_W = L"cover_cache\\cover.jpg";
-static const char* CURRENT_COVER_FILE_A = "cover_cache\\cover.jpg";
+static CoverArtworkKind g_coverArtworkKind = CoverArtworkKind::TrackCover;
+static constexpr bool kTrimLightCoverMargins = false;
+static std::atomic<COLORREF> g_fluentSurfaceColor{ RGB(250, 251, 252) };
+
+struct FluentCornerMask {
+    SDL_Texture* texture = nullptr;
+    int radius = 0;
+    COLORREF color = CLR_INVALID;
+};
+
+static FluentCornerMask g_coverCorners;
+struct CoverComposite {
+    SDL_Texture* texture = nullptr;
+    int width = 0;
+    int height = 0;
+    int radius = 0;
+    COLORREF background = CLR_INVALID;
+};
+static CoverComposite g_coverComposite;
+static std::atomic<bool> g_coverCompositeDirty{ false };
+
+static int SDLCALL OnCoverRenderReset(void*, SDL_Event* event)
+{
+    if (event->type == SDL_RENDER_TARGETS_RESET || event->type == SDL_RENDER_DEVICE_RESET) {
+        g_coverCompositeDirty.store(true, std::memory_order_relaxed);
+    }
+    return 0;
+}
 
 // ShowCQT context
 static SDL_Window* showcqt_window = nullptr;
@@ -54,9 +85,10 @@ static std::mutex showcqt_mutex;
 static std::vector<float> showcqt_audio_buffer;
 static size_t showcqt_audio_read_pos = 0;
 static std::atomic<bool> showcqt_processing_enabled{ true };
+static std::atomic<SpectrumStyle> showcqt_style{ SpectrumStyle::Segments };
+static std::atomic<bool> showcqt_compact_mode{ false };
 std::atomic<bool> showcqt_running{ false };
 std::thread showcqt_thread;
-std::vector<std::wstring> vec_url;
 
 int showcqt_sample_rate = 44100;
 
@@ -66,7 +98,7 @@ static constexpr int SHOWCQT_BUFFER_FRAMES = 24;
 static SDL_Rect DetectCoverContentRect(SDL_Surface* surface)
 {
     SDL_Rect fullRect = { 0, 0, surface ? surface->w : 0, surface ? surface->h : 0 };
-    if (!surface || surface->w < 32 || surface->h < 32) {
+    if (!kTrimLightCoverMargins || !surface || surface->w < 32 || surface->h < 32) {
         return fullRect;
     }
 
@@ -166,32 +198,6 @@ static void PostUiWideMessage(UINT msg, const std::wstring& text)
     }
 }
 
-static int MeasureListBoxTextWidthPx(HWND hList, const std::wstring& text)
-{
-    if (!hList || text.empty()) return 0;
-
-    HDC hdc = GetDC(hList);
-    if (!hdc) return 0;
-
-    HFONT hFont = (HFONT)SendMessageW(hList, WM_GETFONT, 0, 0);
-    HGDIOBJ oldFont = nullptr;
-    if (hFont) {
-        oldFont = SelectObject(hdc, hFont);
-    }
-
-    SIZE textSize = {};
-    int width = 0;
-    if (GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(text.length()), &textSize)) {
-        width = textSize.cx;
-    }
-
-    if (oldFont) {
-        SelectObject(hdc, oldFont);
-    }
-    ReleaseDC(hList, hdc);
-
-    return width + 24; // небольшой запас под внутренние отступы и скролл
-}
 
 
 // Функция для преобразования строки UTF-8 в wstring
@@ -270,7 +276,7 @@ std::wstring url_decode(const std::wstring& str) {
     return result;
 }
 
-HRESULT download_file(const std::wstring& url, const std::wstring& file_path, int timeout) {
+HRESULT download_file(const std::wstring& url, const std::wstring& file_path, int timeout, size_t maxBytes) {
     HINTERNET hInternet = InternetOpen(L"WinAmp/5.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
     if (!hInternet) {
         return E_FAIL;
@@ -281,7 +287,9 @@ HRESULT download_file(const std::wstring& url, const std::wstring& file_path, in
     InternetSetOption(hInternet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
     InternetSetOption(hInternet, INTERNET_OPTION_SEND_TIMEOUT, &timeout, sizeof(timeout));
 
-    HINTERNET hConnect = InternetOpenUrl(hInternet, url.c_str(), NULL, 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0);
+    const DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE |
+        (maxBytes ? INTERNET_FLAG_NO_UI | INTERNET_FLAG_NO_CACHE_WRITE : 0);
+    HINTERNET hConnect = InternetOpenUrl(hInternet, url.c_str(), NULL, 0, flags, 0);
     if (!hConnect) {
         InternetCloseHandle(hInternet);
         return E_FAIL;
@@ -295,19 +303,27 @@ HRESULT download_file(const std::wstring& url, const std::wstring& file_path, in
     }
 
     char buffer[4096];
-    DWORD bytesRead;
+    DWORD bytesRead = 0;
     DWORD bytesWritten;
     HRESULT hr = S_OK;
+    size_t totalBytes = 0;
+    const ULONGLONG started = GetTickCount64();
 
-    while (InternetReadFile(hConnect, buffer, sizeof(buffer), &bytesRead) && bytesRead > 0) {
+    for (;;) {
+        if (!InternetReadFile(hConnect, buffer, sizeof(buffer), &bytesRead)) {
+            hr = E_FAIL;
+            break;
+        }
+        if (bytesRead == 0) break;
+        if (maxBytes && (bytesRead > maxBytes - totalBytes || GetTickCount64() - started > 8000)) {
+            hr = E_FAIL;
+            break;
+        }
         if (!WriteFile(hFile, buffer, bytesRead, &bytesWritten, NULL) || bytesRead != bytesWritten) {
             hr = E_FAIL;
             break;
         }
-    }
-
-    if (bytesRead == 0 && GetLastError() != ERROR_SUCCESS) {
-        hr = E_FAIL;
+        totalBytes += bytesRead;
     }
 
     CloseHandle(hFile);
@@ -447,10 +463,85 @@ static constexpr char kCompactAlwaysOnTopMagic[] = "COTP001";
 static constexpr char kParametricEqMagic[] = "PEQ5001";
 static constexpr char kCompactWithoutSpectrumMagic[] = "CNSP001";
 static constexpr char kCompactWindowPositionMagic[] = "CPOS001";
+static constexpr char kSpectrumStyleMagic[] = "SPCT001";
+static constexpr char kStationTracksMagic[] = "STRK001";
+static constexpr char kLocalFoldersMagic[] = "FLDR001";
+static constexpr char kLastLocalFolderMagic[] = "LLOC001";
+static constexpr char kStationPlaylistCatalogMagic[] = "M3UC001";
+static constexpr size_t kStationTrackMaxChars = 1024;
+static constexpr uint32_t kMaxSavedPlaylistStations = 32768;
 static constexpr int kLegacyParametricEqBandCount = 5;
 static constexpr int kFiveKhzBandIndex = 3;
 
-void savePlaylistToDat(const std::wstring& filename, const std::vector<PlaylistItem>& playlist, int selectedIndex) {
+static void WriteStationPlaylistCatalog(std::ofstream& ofs, const StationPlaylistCatalog& catalog)
+{
+    ofs.write(kStationPlaylistCatalogMagic, sizeof(kStationPlaylistCatalogMagic));
+    write_wstring(ofs, catalog.lastOpened);
+    write_wstring(ofs, catalog.lastRadioPlaylist);
+    write_wstring(ofs, catalog.lastRadioUrl.substr(0, kLocalMaxPathChars));
+    const auto playlistCount = static_cast<uint32_t>(catalog.entries.size());
+    ofs.write(reinterpret_cast<const char*>(&playlistCount), sizeof(playlistCount));
+    for (const auto& entry : catalog.entries) {
+        write_wstring(ofs, entry.path);
+        write_wstring(ofs, entry.selectedUrl.substr(0, kLocalMaxPathChars));
+        uint32_t stationCount = 0;
+        const auto countPosition = ofs.tellp();
+        ofs.write(reinterpret_cast<const char*>(&stationCount), sizeof(stationCount));
+        for (const auto& station : entry.stations) {
+            if (stationCount == kMaxSavedPlaylistStations) break;
+            if (station.url.empty() || station.url.size() > kLocalMaxPathChars ||
+                (!station.disable_name_icy && station.lastTrack.title.empty() && station.lastTrack.artist.empty())) continue;
+            write_wstring(ofs, station.url);
+            const uint8_t manualName = station.disable_name_icy;
+            ofs.write(reinterpret_cast<const char*>(&manualName), sizeof(manualName));
+            write_wstring(ofs, station.lastTrack.title.substr(0, kStationTrackMaxChars));
+            write_wstring(ofs, station.lastTrack.artist.substr(0, kStationTrackMaxChars));
+            ++stationCount;
+        }
+        const auto endPosition = ofs.tellp();
+        ofs.seekp(countPosition);
+        ofs.write(reinterpret_cast<const char*>(&stationCount), sizeof(stationCount));
+        ofs.seekp(endPosition);
+    }
+}
+
+static void ReadStationPlaylistCatalog(std::ifstream& ifs, StationPlaylistCatalog& catalog)
+{
+    char magic[sizeof(kStationPlaylistCatalogMagic)] = {};
+    StationPlaylistCatalog saved;
+    uint32_t playlistCount = 0;
+    if (!ifs.read(magic, sizeof(magic)) ||
+        memcmp(magic, kStationPlaylistCatalogMagic, sizeof(magic)) != 0 ||
+        !read_wstring_limited(ifs, saved.lastOpened, kLocalMaxPathChars) ||
+        !read_wstring_limited(ifs, saved.lastRadioPlaylist, kLocalMaxPathChars) ||
+        !read_wstring_limited(ifs, saved.lastRadioUrl, kLocalMaxPathChars) ||
+        !ifs.read(reinterpret_cast<char*>(&playlistCount), sizeof(playlistCount)) ||
+        playlistCount > kMaxStationPlaylists) return;
+    for (uint32_t i = 0; i < playlistCount; ++i) {
+        SavedStationPlaylist entry;
+        uint32_t stationCount = 0;
+        if (!read_wstring_limited(ifs, entry.path, kLocalMaxPathChars) ||
+            !read_wstring_limited(ifs, entry.selectedUrl, kLocalMaxPathChars) ||
+            !ifs.read(reinterpret_cast<char*>(&stationCount), sizeof(stationCount)) ||
+            stationCount > kMaxSavedPlaylistStations) return;
+        for (uint32_t row = 0; row < stationCount; ++row) {
+            PlaylistItem station;
+            uint8_t manualName = 0;
+            if (!read_wstring_limited(ifs, station.url, kLocalMaxPathChars) ||
+                !ifs.read(reinterpret_cast<char*>(&manualName), sizeof(manualName)) || manualName > 1 ||
+                !read_wstring_limited(ifs, station.lastTrack.title, kStationTrackMaxChars) ||
+                !read_wstring_limited(ifs, station.lastTrack.artist, kStationTrackMaxChars)) return;
+            station.disable_name_icy = manualName != 0;
+            entry.stations.push_back(std::move(station));
+        }
+        saved.entries.push_back(std::move(entry));
+    }
+    saved.configured = true;
+    catalog = std::move(saved);
+}
+
+void savePlaylistToDat(const std::wstring& filename, const std::vector<PlaylistItem>& playlist, int selectedIndex,
+    const StationPlaylistCatalog& catalog) {
     std::ofstream ofs(filename, std::ios::binary);
     if (!ofs.is_open()) {
         return;
@@ -520,9 +611,31 @@ void savePlaylistToDat(const std::wstring& filename, const std::vector<PlaylistI
     ofs.write(reinterpret_cast<const char*>(&g_compactModePositionSaved), sizeof(g_compactModePositionSaved));
     ofs.write(reinterpret_cast<const char*>(&g_compactModeX), sizeof(g_compactModeX));
     ofs.write(reinterpret_cast<const char*>(&g_compactModeY), sizeof(g_compactModeY));
+
+    ofs.write(kSpectrumStyleMagic, sizeof(kSpectrumStyleMagic));
+    const auto spectrumStyle = static_cast<uint8_t>(GetShowCQTStyle());
+    ofs.write(reinterpret_cast<const char*>(&spectrumStyle), sizeof(spectrumStyle));
+
+    ofs.write(kStationTracksMagic, sizeof(kStationTracksMagic));
+    for (const auto& station : playlist) {
+        write_wstring(ofs, station.lastTrack.title.substr(0, kStationTrackMaxChars));
+        write_wstring(ofs, station.lastTrack.artist.substr(0, kStationTrackMaxChars));
+    }
+    ofs.write(kLocalFoldersMagic, sizeof(kLocalFoldersMagic));
+    const auto folderCount = static_cast<uint32_t>((std::min)(g_localFolders.size(),
+        static_cast<size_t>(kLocalMaxFolders)));
+    ofs.write(reinterpret_cast<const char*>(&folderCount), sizeof(folderCount));
+    for (uint32_t i = 0; i < folderCount; ++i) write_wstring(ofs, g_localFolders[i]);
+    ofs.write(kLastLocalFolderMagic, sizeof(kLastLocalFolderMagic));
+    write_wstring(ofs, g_lastLocalFolder);
+    WriteStationPlaylistCatalog(ofs, catalog);
 }
 
-bool loadPlaylistFromDat(const std::wstring& filename, std::vector<PlaylistItem>& playlist, int& selectedIndex) {
+bool loadPlaylistFromDat(const std::wstring& filename, std::vector<PlaylistItem>& playlist, int& selectedIndex,
+    StationPlaylistCatalog& catalog) {
+    catalog = {};
+    g_localFolders.clear();
+    g_lastLocalFolder.clear();
     std::ifstream ifs(filename, std::ios::binary);
     if (!ifs.is_open()) {
         return false;
@@ -798,6 +911,59 @@ bool loadPlaylistFromDat(const std::wstring& filename, std::vector<PlaylistItem>
         ifs.clear();
     }
 
+    char spectrumMagic[sizeof(kSpectrumStyleMagic)] = {};
+    if (ifs.read(spectrumMagic, sizeof(spectrumMagic)) &&
+        memcmp(spectrumMagic, kSpectrumStyleMagic, sizeof(spectrumMagic)) == 0) {
+        uint8_t style = 0;
+        if (ifs.read(reinterpret_cast<char*>(&style), sizeof(style)) &&
+            (style == static_cast<uint8_t>(SpectrumStyle::Segments) ||
+             style == static_cast<uint8_t>(SpectrumStyle::Fire))) {
+            SetShowCQTStyle(static_cast<SpectrumStyle>(style));
+        }
+    }
+
+    char stationTracksMagic[sizeof(kStationTracksMagic)] = {};
+    if (ifs.read(stationTracksMagic, sizeof(stationTracksMagic)) &&
+        memcmp(stationTracksMagic, kStationTracksMagic, sizeof(stationTracksMagic)) == 0) {
+        for (auto& station : playlist) {
+            StationTrack track;
+            if (!read_wstring_limited(ifs, track.title, kStationTrackMaxChars) ||
+                !read_wstring_limited(ifs, track.artist, kStationTrackMaxChars)) break;
+            station.lastTrack = std::move(track);
+        }
+    }
+
+    char foldersMagic[sizeof(kLocalFoldersMagic)] = {};
+    uint32_t folderCount = 0;
+    if (ifs.read(foldersMagic, sizeof(foldersMagic)) &&
+        memcmp(foldersMagic, kLocalFoldersMagic, sizeof(foldersMagic)) == 0 &&
+        ifs.read(reinterpret_cast<char*>(&folderCount), sizeof(folderCount)) &&
+        folderCount <= kLocalMaxFolders) {
+        std::vector<std::wstring> folders;
+        for (uint32_t i = 0; i < folderCount; ++i) {
+            std::wstring path;
+            if (!read_wstring_limited(ifs, path, kLocalMaxPathChars)) return true;
+            if (path.empty() || path.find(L'\0') != std::wstring::npos ||
+                !std::filesystem::path(path).is_absolute()) continue;
+            if (std::none_of(folders.begin(), folders.end(),
+                [&](const auto& folder) { return SameLocalPath(folder, path); })) {
+                folders.push_back(std::move(path));
+            }
+        }
+        g_localFolders = std::move(folders);
+
+        char lastFolderMagic[sizeof(kLastLocalFolderMagic)] = {};
+        std::wstring path;
+        if (!ifs.read(lastFolderMagic, sizeof(lastFolderMagic)) ||
+            memcmp(lastFolderMagic, kLastLocalFolderMagic, sizeof(lastFolderMagic)) != 0 ||
+            !read_wstring_limited(ifs, path, kLocalMaxPathChars)) return true;
+        if (!path.empty() &&
+            path.find(L'\0') == std::wstring::npos && std::filesystem::path(path).is_absolute()) {
+            g_lastLocalFolder = std::filesystem::path(path).lexically_normal().make_preferred().wstring();
+        }
+        ReadStationPlaylistCatalog(ifs, catalog);
+    }
+
     return true;
 }
 
@@ -857,7 +1023,7 @@ static std::wstring TryLoadStationNameFromIcy(const std::string& url)
     if (!IsSupportedPlaylistUrl(url)) return L"";
 
     HINTERNET hInternet = InternetOpenA(
-        "WinAmp/5.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+        kRadioUserAgent, INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
     if (!hInternet) return L"";
 
     DWORD timeout = 1500;
@@ -912,103 +1078,216 @@ std::wstring ResolveStationNameFromUrl(const std::wstring& url)
     return TryLoadStationNameFromIcy(wstring_to_utf8(url));
 }
 
-void loadPlaylist(const std::wstring& filename, std::vector<PlaylistItem>& playlist) {
-    std::ifstream file(filename);
-    if (!file.is_open()) {
-        std::wstring msg = L"Could not open playlist file: " + filename;
-            MessageBox(NULL, msg.c_str(), L"File Error", MB_OK | MB_ICONERROR);
-        return;
-    }
-
-    playlist.clear();
-
-    std::string line;
-    int lineNumber = 0;
-    int skippedEntries = 0;
-    int validEntries = 0;
-
-    PlaylistItem currentItem;
-    bool expectingUrl = false; // Флаг состояния для парсинга пар #EXTINF/URL
+bool loadPlaylist(const std::wstring& filename, std::vector<PlaylistItem>& playlist, PlaylistFileText& text)
+{
+    std::ifstream file(filename, std::ios::binary);
+    if (!file.is_open()) return false;
+    std::vector<PlaylistItem> loaded;
+    PlaylistFileText parsed;
+    PlaylistItem entry;
+    std::string lead, line;
+    bool awaitingUrl = false;
+    bool firstLine = true;
+    static const std::regex logoAttribute(R"attr((^|[ \t])tvg-logo[ \t]*=[ \t]*"([^"]*)")attr",
+        std::regex::icase);
 
     while (std::getline(file, line)) {
-        ++lineNumber;
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
+        const bool bom = firstLine && line.compare(0, 3, "\xEF\xBB\xBF") == 0;
+        firstLine = false;
+        if (bom) line.erase(0, 3);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string value = TrimAscii(line);
+        if (!awaitingUrl && loaded.empty() && lead.empty() && value.rfind("#EXTM3U", 0) == 0) {
+            parsed.header = (bom ? "\xEF\xBB\xBF" : "") + line;
         }
-        line = TrimAscii(line);
-        if (line.empty()) {
-            continue;
+        else if (value.rfind("#EXTINF:", 0) == 0) {
+            if (awaitingUrl) parsed.editable = false;
+            entry = {};
+            entry.m3uLeading.swap(lead);
+            bool quoted = false;
+            size_t comma = 8;
+            for (; comma < value.size(); ++comma) {
+                if (value[comma] == '"') quoted = !quoted;
+                else if (value[comma] == ',' && !quoted) break;
+            }
+            if (comma == value.size()) parsed.editable = false;
+            else entry.name = utf8_to_wstring(TrimAscii(value.substr(comma + 1)));
+            const auto attributes = value.substr(8, comma - 8);
+            std::smatch logo;
+            if (std::regex_search(attributes, logo, logoAttribute)) {
+                entry.logo = utf8_to_wstring(TrimAscii(logo[2].str()));
+            }
+            entry.m3uProperties = std::regex_replace(attributes, logoAttribute, "");
+            awaitingUrl = true;
         }
-
-        if (expectingUrl) {
-            // Предыдущая строка была #EXTINF, значит, эта строка должна быть URL.
-            if (line[0] != '#' && IsSupportedPlaylistUrl(line)) {
-                // Это действительный URL. Завершаем формирование элемента плейлиста.
-                currentItem.url = utf8_to_wstring(line);
-                if (currentItem.name.empty()) {
-                    currentItem.name = currentItem.url;
-                }
-                playlist.push_back(currentItem);
-                ++validEntries;
-                expectingUrl = false;
-                continue; // Элемент завершен, переходим к следующей строке.
-            }
-            else {
-                // Это недействительный URL. #EXTINF с предыдущей строки недействителен.
-                ++skippedEntries;
-                //LogToUI("loadPlaylist: Expected a URL but found an invalid line " + std::to_string(lineNumber));
-                // Сбрасываем состояние и go дальше для повторной обработки
-                // текущей строки, так как она может быть началом новой записи (например, еще один #EXTINF).
-                expectingUrl = false;
-            }
+        else if (value.empty() || value.front() == '#') {
+            if (value.rfind("#EXT-X-", 0) == 0) parsed.editable = false;
+            auto& target = awaitingUrl ? entry.m3uBetween : lead;
+            target += line;
+            target += '\n';
         }
-
-        if (line.rfind("#EXTINF:", 0) == 0) {
-            // Начало нового расширенного элемента.
-            currentItem = PlaylistItem();
-            size_t comma_pos = line.find(',');
-            if (comma_pos != std::string::npos) {
-                std::string namePart = TrimAscii(line.substr(comma_pos + 1));
-                if (!namePart.empty()) {
-                    currentItem.name = utf8_to_wstring(namePart);
-                }
-            }
-            expectingUrl = true; // Устанавливаем состояние ожидания URL на следующей строке.
+        else if (IsSupportedPlaylistUrl(value)) {
+            if (!awaitingUrl) entry.m3uLeading.swap(lead);
+            entry.url = utf8_to_wstring(value);
+            if (entry.name.empty()) entry.name = entry.url;
+            loaded.push_back(std::move(entry));
+            entry = {};
+            awaitingUrl = false;
         }
-        else if (line[0] != '#') {
-            // Это одиночный URL (не комментарий и не часть пары #EXTINF).
-            if (IsSupportedPlaylistUrl(line)) {
-                PlaylistItem item;
-                item.url = utf8_to_wstring(line);
-                item.name = item.url;
-                playlist.push_back(item);
-                ++validEntries;
-            }
-            else {
-                ++skippedEntries;
-                LogToUI("loadPlaylist: invalid standalone URL at line " + std::to_string(lineNumber) + " -> " + line);
-            }
+        else {
+            // Unsupported entries may be read past, but must never be dropped on a save.
+            parsed.editable = false;
+            entry = {};
+            awaitingUrl = false;
         }
-        // Если строка является комментарием и мы не ожидаем URL, она просто игнорируется.
     }
 
-    // Если файл закончился, пока мы ждали URL для последнего элемента.
-    if (expectingUrl) {
-        ++skippedEntries;
-    }
-
-    if (validEntries == 0) {
-        std::wstring msg = L"No valid playlist entries found in: " + filename;
-            MessageBox(NULL, msg.c_str(), L"Playlist Error", MB_OK | MB_ICONWARNING);
-    }
-    else if (skippedEntries > 0) {
-        LogToUI("loadPlaylist: loaded " + std::to_string(validEntries) + " entries, skipped " + std::to_string(skippedEntries) + " invalid item(s).");
-    }
+    if (awaitingUrl) parsed.editable = false;
+    if (file.bad() || (loaded.empty() && !parsed.editable)) return false;
+    parsed.trailing = std::move(lead);
+    playlist.swap(loaded);
+    text = std::move(parsed);
+    return true;
 }
 
-bool initCoverRenderer(HWND hDlg)
+std::string SerializeStationPlaylist(const std::vector<PlaylistItem>& stations, const PlaylistFileText& text)
 {
-    if (gRenderer) return true; // уже инициализировано
+    const auto singleLine = [](const std::wstring& value) {
+        auto result = wstring_to_utf8(value);
+        for (char& ch : result) if (ch == '\r' || ch == '\n') ch = ' ';
+        return result;
+    };
+    std::ostringstream file;
+    file << text.header << '\n';
+    for (const auto& station : stations) {
+        file << station.m3uLeading << "#EXTINF:" << (station.m3uProperties.empty() ? "-1" : station.m3uProperties);
+        if (!station.logo.empty()) {
+            auto logo = singleLine(station.logo);
+            std::replace(logo.begin(), logo.end(), '"', ' ');
+            file << " tvg-logo=\"" << logo << '"';
+        }
+        file << ',' << singleLine(station.name) << '\n';
+        file << station.m3uBetween << singleLine(station.url) << '\n';
+    }
+    file << text.trailing;
+    return file ? file.str() : std::string{};
+}
+
+void SetFluentSurfaceColor(COLORREF color)
+{
+    g_fluentSurfaceColor.store(color, std::memory_order_relaxed);
+    g_coverCompositeDirty.store(true, std::memory_order_relaxed);
+}
+
+static bool BlendFluentCorners(SDL_Renderer* renderer, FluentCornerMask& mask,
+    int width, int height, int radius, COLORREF background)
+{
+    float scaleX = 1.0f;
+    float scaleY = 1.0f;
+    SDL_RenderGetScale(renderer, &scaleX, &scaleY);
+    if (scaleX <= 0.0f || scaleY <= 0.0f) return false;
+
+    // Rasterize and place the mask in output pixels, even with a logical SDL viewport.
+    const int pixelWidth = static_cast<int>(std::lround(width * scaleX));
+    const int pixelHeight = static_cast<int>(std::lround(height * scaleY));
+    radius = static_cast<int>(std::lround(radius * (std::min)(scaleX, scaleY)));
+    radius = (std::min)({ radius, pixelWidth / 2, pixelHeight / 2 });
+    if (radius <= 0) return true;
+
+    const int atlasSide = radius * 2;
+    if (!mask.texture || mask.radius != radius) {
+        // Rasterize one quadrant and mirror it so the four corners match exactly.
+        std::vector<Uint32> quadrant(static_cast<size_t>(radius) * radius, 0);
+        {
+            const int stride = radius * static_cast<int>(sizeof(Uint32));
+            Gdiplus::Bitmap bitmap(radius, radius, stride, PixelFormat32bppARGB,
+                reinterpret_cast<BYTE*>(quadrant.data()));
+            if (bitmap.GetLastStatus() != Gdiplus::Ok) return false;
+            Gdiplus::Graphics graphics(&bitmap);
+            graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            const Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255));
+            if (graphics.FillEllipse(&white, 0, 0, atlasSide, atlasSide) != Gdiplus::Ok) return false;
+        }
+
+        std::vector<Uint32> pixels(static_cast<size_t>(atlasSide) * atlasSide);
+        for (int y = 0; y < radius; ++y) {
+            const size_t quadrantRow = static_cast<size_t>(y) * radius;
+            const size_t top = static_cast<size_t>(y) * atlasSide;
+            const size_t bottom = static_cast<size_t>(atlasSide - y - 1) * atlasSide;
+            for (int x = 0; x < radius; ++x) {
+                const Uint32 coverage = quadrant[quadrantRow + x] >> 24;
+                const Uint32 transposedCoverage = quadrant[static_cast<size_t>(x) * radius + y] >> 24;
+                const Uint32 alpha = 255u - (coverage + transposedCoverage + 1) / 2;
+                const Uint32 pixel = (alpha << 24) | 0x00FFFFFF;
+                pixels[top + x] = pixels[top + atlasSide - x - 1] = pixel;
+                pixels[bottom + x] = pixels[bottom + atlasSide - x - 1] = pixel;
+            }
+        }
+
+        SDL_Texture* texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+            SDL_TEXTUREACCESS_STATIC, atlasSide, atlasSide);
+        if (!texture) return false;
+        if (SDL_UpdateTexture(texture, nullptr, pixels.data(), atlasSide * sizeof(Uint32)) != 0 ||
+            SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) != 0 ||
+            SDL_SetTextureScaleMode(texture, SDL_ScaleModeNearest) != 0) {
+            SDL_DestroyTexture(texture);
+            return false;
+        }
+        if (mask.texture) SDL_DestroyTexture(mask.texture);
+        mask = { texture, radius, CLR_INVALID };
+    }
+    if (mask.color != background) {
+        if (SDL_SetTextureColorMod(mask.texture, GetRValue(background), GetGValue(background),
+            GetBValue(background)) != 0) return false;
+        mask.color = background;
+    }
+
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            const SDL_Rect source = { x * radius, y * radius, radius, radius };
+            const SDL_FRect target = {
+                (x ? pixelWidth - radius : 0) / scaleX,
+                (y ? pixelHeight - radius : 0) / scaleY,
+                radius / scaleX, radius / scaleY
+            };
+            if (SDL_RenderCopyF(renderer, mask.texture, &source, &target) != 0) return false;
+        }
+    }
+    return true;
+}
+
+static SDL_Surface* LoadCoverSurface(const char* coverFile, const std::vector<uint8_t>* embedded)
+{
+    if (embedded) {
+        if (embedded->empty()) return nullptr;
+        return IMG_Load_RW(SDL_RWFromConstMem(embedded->data(), static_cast<int>(embedded->size())), 1);
+    }
+    std::lock_guard<std::mutex> lock(g_coverFileMutex);
+    return IMG_Load(coverFile);
+}
+
+static bool PrepareCoverTexture(const char* coverFile, CoverArtworkKind kind,
+    const std::vector<uint8_t>* embedded, SDL_Texture*& texture, SDL_Rect& contentRect)
+{
+    if (kind == CoverArtworkKind::LocalPlaceholder) return true;
+    auto* surface = LoadCoverSurface(coverFile, embedded);
+    if (!surface) return false;
+    if (kind == CoverArtworkKind::TrackCover) contentRect = DetectCoverContentRect(surface);
+    texture = SDL_CreateTextureFromSurface(gRenderer, surface);
+    SDL_FreeSurface(surface);
+    return texture != nullptr;
+}
+
+static bool HasCoverContent()
+{
+    return gTexture || g_coverArtworkKind == CoverArtworkKind::LocalPlaceholder;
+}
+
+bool initCoverRenderer(HWND hDlg, const char* coverFile, CoverArtworkKind kind,
+    const std::vector<uint8_t>* embedded)
+{
+    if (gRenderer) return reloadCoverTexture(coverFile, kind, embedded);
 
     HWND hStatic = GetDlgItem(hDlg, IDC_STATIC_IMG);
     if (!hStatic) return false;
@@ -1035,8 +1314,6 @@ bool initCoverRenderer(HWND hDlg)
         rc.right = rc.left + coverSide;
         rc.bottom = rc.top + coverSide;
     }
-    ShowWindow(hStatic, SW_HIDE);
-
     // Создаём SDL окно один раз
     gWindow = SDL_CreateWindow("", rc.left, rc.top, w, h,
         SDL_WINDOW_BORDERLESS | SDL_WINDOW_SHOWN); 
@@ -1053,7 +1330,6 @@ bool initCoverRenderer(HWND hDlg)
     style |= WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
     SetWindowLongPtr(sdlHwnd, GWL_STYLE, style);
     SetWindowPos(sdlHwnd, HWND_TOP, rc.left, rc.top, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-    ShowWindow(GetDlgItem(hDlg, IDC_STATIC_IMG), SW_HIDE);
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -1068,76 +1344,50 @@ bool initCoverRenderer(HWND hDlg)
         }
     }
 
-    // Загружаем текстуру один раз
-    SDL_Surface* surf = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_coverFileMutex);
-        surf = IMG_Load(CURRENT_COVER_FILE_A);
-    }
-    if (!surf) {
-        // ошибка
+    SDL_Texture* initialTexture = nullptr;
+    SDL_Rect contentRect{};
+    if (!PrepareCoverTexture(coverFile, kind, embedded, initialTexture, contentRect)) {
         SDL_DestroyRenderer(gRenderer);
         SDL_DestroyWindow(gWindow);
-        gRenderer  = nullptr;
-		gWindow = nullptr;
-        return false;
-    }
-    const SDL_Rect contentRect = DetectCoverContentRect(surf);
-    SDL_Texture* initialTexture = SDL_CreateTextureFromSurface(gRenderer, surf);
-    SDL_FreeSurface(surf);
-    if (!initialTexture) {
-        // ошибка
-        SDL_DestroyRenderer(gRenderer);
-        SDL_DestroyWindow(gWindow);
-        gRenderer =  nullptr;
-		gWindow = nullptr;
+        gRenderer = nullptr;
+        gWindow = nullptr;
         return false;
     }
     gTexture = initialTexture;
     gCoverContentRect = contentRect;
+    g_coverArtworkKind = kind;
+    SDL_AddEventWatch(OnCoverRenderReset, nullptr);
+    ShowWindow(hStatic, SW_HIDE);
 
     return true;
 }
 
-bool reloadCoverTexture()
+bool reloadCoverTexture(const char* coverFile, CoverArtworkKind kind,
+    const std::vector<uint8_t>* embedded)
 {
     if (!gRenderer) {
         //LogToUI("!gRenderer error: " + std::string(SDL_GetError()));
         return false;
     }
 
-    // Сначала полностью готовим новую текстуру. Старую удаляем только после успеха.
-    SDL_Surface* surf = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_coverFileMutex);
-        surf = IMG_Load(CURRENT_COVER_FILE_A);
-    }
-    if (!surf) {
-        //LogToUI("IMG_Load error: " + std::string(SDL_GetError()));
-        return false;
-    }
+    if (kind == CoverArtworkKind::LocalPlaceholder && kind == g_coverArtworkKind) return true;
+    SDL_Texture* newTexture = nullptr;
+    SDL_Rect newContentRect{};
+    if (!PrepareCoverTexture(coverFile, kind, embedded, newTexture, newContentRect)) return false;
 
-    const SDL_Rect newContentRect = DetectCoverContentRect(surf);
-    SDL_Texture* newTexture = SDL_CreateTextureFromSurface(gRenderer, surf);
-    SDL_FreeSurface(surf);
-
-    if (!newTexture) {
-        //LogToUI("SDL_CreateTextureFromSurface error: " + std::string(SDL_GetError()));
-        return false;
-    }
-
-    if (gTexture) {
-        SDL_DestroyTexture(gTexture);
-    }
+    if (g_coverComposite.texture) SDL_DestroyTexture(g_coverComposite.texture);
+    g_coverComposite = {};
+    if (gTexture) SDL_DestroyTexture(gTexture);
     gTexture = newTexture;
     gCoverContentRect = newContentRect;
+    g_coverArtworkKind = kind;
 
     return true;
 }
 
 HWND getCoverRendererWindow()
 {
-    if (!gWindow) {
+    if (!gWindow || !HasCoverContent()) {
         return nullptr;
     }
 
@@ -1150,10 +1400,107 @@ HWND getCoverRendererWindow()
     return wmInfo.info.win.window;
 }
 
+void ClearCoverArtwork()
+{
+    const HWND window = getCoverRendererWindow();
+    g_coverArtworkKind = CoverArtworkKind::TrackCover;
+    if (auto* texture = std::exchange(gTexture, nullptr)) SDL_DestroyTexture(texture);
+    if (g_coverComposite.texture) SDL_DestroyTexture(g_coverComposite.texture);
+    g_coverComposite = {};
+    if (window) ShowWindow(window, SW_HIDE);
+}
+
+static SDL_Rect StationLogoDestination(int sourceWidth, int sourceHeight, int width, int height)
+{
+    constexpr int kMaxLogoSide = 300;
+    const double scale = (std::min)({ 1.0,
+        static_cast<double>((std::min)(width, kMaxLogoSide)) / sourceWidth,
+        static_cast<double>((std::min)(height, kMaxLogoSide)) / sourceHeight });
+    const int logoWidth = (std::max)(1, static_cast<int>(std::lround(sourceWidth * scale)));
+    const int logoHeight = (std::max)(1, static_cast<int>(std::lround(sourceHeight * scale)));
+    return { (width - logoWidth) / 2, (height - logoHeight) / 2, logoWidth, logoHeight };
+}
+
+static bool RenderCoverImage(int width, int height, COLORREF background)
+{
+    if (g_coverArtworkKind == CoverArtworkKind::LocalPlaceholder) {
+        return DrawMainCoverPlaceholder(gRenderer, width, height);
+    }
+    int texW = 0;
+    int texH = 0;
+    if (SDL_QueryTexture(gTexture, nullptr, nullptr, &texW, &texH) != 0 || texW <= 0 || texH <= 0) {
+        return false;
+    }
+
+    if (SDL_SetRenderDrawColor(gRenderer, GetRValue(background), GetGValue(background),
+        GetBValue(background), 255) != 0 || SDL_RenderClear(gRenderer) != 0) return false;
+
+    if (g_coverArtworkKind == CoverArtworkKind::StationLogo) {
+        const SDL_Rect dst = StationLogoDestination(texW, texH, width, height);
+        return SDL_RenderCopy(gRenderer, gTexture, nullptr, &dst) == 0;
+    }
+
+    SDL_Rect src = gCoverContentRect;
+    if (src.x < 0 || src.y < 0 || src.w <= 0 || src.h <= 0 ||
+        src.x + src.w > texW || src.y + src.h > texH) {
+        src = { 0, 0, texW, texH };
+    }
+    const int side = (std::min)(src.w, src.h);
+    src.x += (src.w - side) / 2;
+    src.y += (src.h - side) / 2;
+    src.w = src.h = side;
+
+    const SDL_Rect dst = { 0, 0, width, height };
+    return SDL_RenderCopy(gRenderer, gTexture, &src, &dst) == 0;
+}
+
+static bool PresentCoverFrame(HWND hDlg)
+{
+    if (!gRenderer || !HasCoverContent()) return false;
+    int width = 0, height = 0;
+    if (SDL_GetRendererOutputSize(gRenderer, &width, &height) != 0 ||
+        width <= 0 || height <= 0 || SDL_RenderSetViewport(gRenderer, nullptr) != 0) return false;
+
+    const COLORREF background = g_fluentSurfaceColor.load(std::memory_order_relaxed);
+    const int radius = MulDiv(kFluentMediaCornerRadius, GetDpiForWindow(hDlg), 96);
+    if (g_coverCompositeDirty.exchange(false, std::memory_order_relaxed) ||
+        g_coverComposite.width != width || g_coverComposite.height != height ||
+        g_coverComposite.radius != radius || g_coverComposite.background != background) {
+        if (g_coverComposite.texture) SDL_DestroyTexture(g_coverComposite.texture);
+        g_coverComposite = {};
+    }
+
+    if (!g_coverComposite.texture && SDL_RenderTargetSupported(gRenderer) && !SDL_GetRenderTarget(gRenderer)) {
+        // Cache the rounded artwork separately from the track labels.
+        auto* target = SDL_CreateTexture(gRenderer, SDL_PIXELFORMAT_ARGB8888,
+            SDL_TEXTUREACCESS_TARGET, width, height);
+        if (target && SDL_SetTextureBlendMode(target, SDL_BLENDMODE_NONE) == 0 &&
+            SDL_SetRenderTarget(gRenderer, target) == 0) {
+            const bool prepared = RenderCoverImage(width, height, background) &&
+                BlendFluentCorners(gRenderer, g_coverCorners, width, height, radius, background) &&
+                DrawMainCoverOutline(gRenderer, width, height, radius);
+            if (SDL_SetRenderTarget(gRenderer, nullptr) != 0) {
+                SDL_DestroyTexture(target);
+                return false;
+            }
+            if (prepared) g_coverComposite = { std::exchange(target, nullptr), width, height, radius, background };
+        }
+        if (target) SDL_DestroyTexture(target);
+    }
+    if (!g_coverComposite.texture ||
+        SDL_RenderCopy(gRenderer, g_coverComposite.texture, nullptr, nullptr) != 0) {
+        if (!RenderCoverImage(width, height, background)) return false;
+        BlendFluentCorners(gRenderer, g_coverCorners, width, height, radius, background);
+    }
+    DrawMainCoverTrackLabels(gRenderer, width, height);
+    SDL_RenderPresent(gRenderer);
+    return true;
+}
+
 bool redrawCoverImage(HWND hDlg)
 {
     // 1. Валидация ресурсов
-    if (!gRenderer || !gTexture || !gWindow) {
+    if (!gRenderer || !HasCoverContent() || !gWindow) {
         //LogToUI("Error: NULL SDL resource");
         return false;
     }
@@ -1206,73 +1553,30 @@ bool redrawCoverImage(HWND hDlg)
         }
     }
 
-    int rendererW = 0;
-    int rendererH = 0;
-    if (SDL_GetRendererOutputSize(gRenderer, &rendererW, &rendererH) != 0 ||
-        rendererW <= 0 || rendererH <= 0) {
-        return false;
-    }
-    if (SDL_RenderSetViewport(gRenderer, nullptr) != 0) {
-        return false;
-    }
-
-    // Размеры текстуры
-    int texW, texH;
-    if (SDL_QueryTexture(gTexture, nullptr, nullptr, &texW, &texH) != 0 || texW <= 0 || texH <= 0) {
-        //LogToUI("Texture query failed: " + std::string(SDL_GetError()));
-        return false;
-    }
-
-    SDL_Rect srcRect = gCoverContentRect;
-    if (srcRect.x < 0 || srcRect.y < 0 || srcRect.w <= 0 || srcRect.h <= 0 ||
-        srcRect.x + srcRect.w > texW || srcRect.y + srcRect.h > texH) {
-        srcRect = { 0, 0, texW, texH };
-    }
-
-    // Центральный кроп
-    if (srcRect.w > srcRect.h) {
-        srcRect.x += (srcRect.w - srcRect.h) / 2;
-        srcRect.w = srcRect.h;
-    }
-    else if (srcRect.h > srcRect.w) {
-        srcRect.y += (srcRect.h - srcRect.w) / 2;
-        srcRect.h = srcRect.w;
-    }
-
-    // srcRect is square; cover the complete near-square renderer without a one-pixel offset.
-    SDL_Rect dstRect = { 0, 0, rendererW, rendererH };
-
-    // Отрисовка
-    COLORREF bg = GetSysColor(COLOR_3DFACE);
-    SDL_SetRenderDrawColor(gRenderer, GetRValue(bg), GetGValue(bg), GetBValue(bg), 255);
-
-    if (SDL_RenderClear(gRenderer) != 0 ||
-        SDL_RenderCopy(gRenderer, gTexture, &srcRect, &dstRect) != 0) {
-        //LogToUI("Render error: " + std::string(SDL_GetError()));
-        return false;
-    }
-
-    SDL_RenderPresent(gRenderer);
-
-    return true;
+    return PresentCoverFrame(hDlg);
 }
 
 
-void cleanupSDL() {
-    if (gTexture) {
-        SDL_DestroyTexture(gTexture);
-        gTexture = NULL;
-    }
+void resetCoverRenderer() {
+    auto* renderer = std::exchange(gRenderer, nullptr);
+    auto* window = std::exchange(gWindow, nullptr);
+    gTexture = nullptr;
     gCoverContentRect = { 0, 0, 0, 0 };
-    if (gRenderer) {
-        SDL_DestroyRenderer(gRenderer);
-        gRenderer = NULL;
+    g_coverArtworkKind = CoverArtworkKind::TrackCover;
+    g_coverCorners = {};
+    g_coverComposite = {};
+    g_coverCompositeDirty.store(false, std::memory_order_relaxed);
+    if (renderer) {
+        SDL_DelEventWatch(OnCoverRenderReset, nullptr);
+        // SDL destroys every remaining texture still attached to this renderer.
+        ReleaseMainCoverTrackLabels();
+        SDL_DestroyRenderer(renderer);
     }
-    if (gWindow) {
-        SDL_DestroyWindow(gWindow);
-        gWindow = NULL;
-    }
+    if (window) SDL_DestroyWindow(window);
+}
 
+void cleanupSDL() {
+    resetCoverRenderer();
     IMG_Quit();
     //SDL_Quit();
 }
@@ -1976,39 +2280,148 @@ void remove_patterns(std::string& s, const std::vector<std::string>& patterns, b
     }
 }
 
-static std::string CollapseRepeatedTrailingTitle(std::string value)
+//Pulsedriver - Superstar (Radio Mix) |1|
+
+static void NormalizePlusEncodedTrackMetadata(std::string& value)
 {
-    static const std::string separator = " - ";
+    const size_t separator = value.find("+-+");
+    if (separator == std::string::npos) return;
 
-    while (true) {
-        const size_t sepPos = value.rfind(separator);
-        if (sepPos == std::string::npos) {
-            break;
-        }
-
-        std::string prefix = TrimAscii(value.substr(0, sepPos));
-        const std::string suffix = TrimAscii(value.substr(sepPos + separator.size()));
-        if (prefix.empty() || suffix.empty() || prefix.size() < suffix.size()) {
-            break;
-        }
-
-        const size_t suffixPos = prefix.size() - suffix.size();
-        if (prefix.compare(suffixPos, suffix.size(), suffix) != 0) {
-            break;
-        }
-
-        const bool suffixStartsAfterSeparator =
-            suffixPos >= separator.size() &&
-            prefix.compare(suffixPos - separator.size(), separator.size(), separator) == 0;
-
-        if (!suffixStartsAfterSeparator) {
-            break;
-        }
-
-        value = prefix;
+    std::replace(value.begin(), value.end(), '+', ' ');
+    std::string artist = TrimAscii(value.substr(0, separator));
+    const std::string title = TrimAscii(value.substr(separator + 3));
+    const size_t half = artist.size() / 2;
+    if (half > 0 && artist.size() == 2 * half && artist.compare(0, half, artist, half, half) == 0) {
+        artist.resize(half);
     }
 
-    return value;
+    if (artist.empty()) value = title;
+    else if (title.empty()) value = std::move(artist);
+    else value = artist + " - " + title;
+}
+
+static std::string CollapseRepeatedTrailingTitle(std::string value)
+{
+    value = TrimAscii(value);
+
+    const std::string artistSep = " - ";
+    const size_t sepPos = value.find(artistSep);
+    if (sepPos == std::string::npos) {
+        return value;
+    }
+
+    std::string artist = TrimAscii(value.substr(0, sepPos));
+    std::string title = TrimAscii(value.substr(sepPos + artistSep.size()));
+
+    // 1. Схлопываем повтор артиста: "666, 666" -> "666"
+    {
+        std::vector<std::string> parts;
+        size_t pos = 0;
+
+        while (true) {
+            const size_t p = artist.find(", ", pos);
+            if (p == std::string::npos) {
+                parts.push_back(TrimAscii(artist.substr(pos)));
+                break;
+            }
+
+            parts.push_back(TrimAscii(artist.substr(pos, p - pos)));
+            pos = p + 2;
+        }
+
+        std::vector<std::string> kept;
+        for (const auto& part : parts) {
+            if (part.empty()) {
+                continue;
+            }
+
+            if (kept.empty() || kept.back() != part) {
+                kept.push_back(part);
+            }
+        }
+
+        artist.clear();
+        for (size_t i = 0; i < kept.size(); ++i) {
+            if (i != 0) {
+                artist += ", ";
+            }
+            artist += kept[i];
+        }
+    }
+
+    // 2. Нормализуем заголовок для сравнения:
+    // "The Real Bass (Radio Mix)" -> "The Real Bass"
+    auto titleCore = [](std::string s) {
+        s = TrimAscii(s);
+
+        while (!s.empty() && s.back() == ')') {
+            const size_t openPos = s.rfind('(');
+            if (openPos == std::string::npos) {
+                break;
+            }
+            s = TrimAscii(s.substr(0, openPos));
+        }
+
+        return s;
+        };
+
+    const std::vector<std::string> titleSeps = { " / ", " : ", " - " };
+
+    std::vector<std::string> parts;
+    std::vector<std::string> seps;
+
+    size_t pos = 0;
+    while (true) {
+        size_t bestPos = std::string::npos;
+        std::string bestSep;
+
+        for (const auto& sep : titleSeps) {
+            const size_t p = title.find(sep, pos);
+            if (p != std::string::npos &&
+                (bestPos == std::string::npos || p < bestPos)) {
+                bestPos = p;
+                bestSep = sep;
+            }
+        }
+
+        if (bestPos == std::string::npos) {
+            parts.push_back(TrimAscii(title.substr(pos)));
+            break;
+        }
+
+        parts.push_back(TrimAscii(title.substr(pos, bestPos - pos)));
+        seps.push_back(bestSep);
+        pos = bestPos + bestSep.size();
+    }
+
+    if (parts.empty()) {
+        return artist;
+    }
+
+    const std::string firstCore = titleCore(parts.front());
+
+    // Убираем повторяющиеся хвостовые варианты заголовка:
+    // "Title (Radio Mix) / Title : Title (Radio Mix)" -> "Title (Radio Mix)"
+    while (parts.size() > 1 && titleCore(parts.back()) == firstCore) {
+        parts.pop_back();
+        seps.pop_back();
+    }
+
+    std::string normalizedTitle = parts.front();
+    for (size_t i = 0; i < seps.size(); ++i) {
+        normalizedTitle += seps[i];
+        normalizedTitle += parts[i + 1];
+    }
+
+    if (artist.empty()) {
+        return normalizedTitle;
+    }
+
+    if (normalizedTitle.empty()) {
+        return artist;
+    }
+
+    return artist + artistSep + normalizedTitle;
 }
 
 void replace_all(std::string& s, const std::string& from, const std::string& to) {
@@ -2021,18 +2434,49 @@ void replace_all(std::string& s, const std::string& from, const std::string& to)
 }
 
 std::string remove_prefix(std::string s) {
-    size_t i = 0;
-    // пропустить цифры
-    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
-    // пропустить пробелы
-    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
-    // затем ожидаем '|' и возможные пробелы после
-    if (i < s.size() && s[i] == '|') {
-        ++i;
+    // "123 | Текст"
+    {
+        size_t i = 0;
+        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
         while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
-        return s.substr(i);
+        if (i < s.size() && s[i] == '|') {
+            ++i;
+            while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+            return s.substr(i);
+        }
     }
-    return s; // если шаблон не найден — вернуть как есть
+
+    // "Текст |123" | "Текст | 123" | "Текст |123|" | "ntrc + |1|"
+    {
+        size_t end = s.size();
+
+        // необязательный закрывающий '|' (для шаблона "|N|")
+        if (end > 0 && s[end - 1] == '|') {
+            --end;
+        }
+
+        // пробелы перед цифрами
+        while (end > 0 && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+
+        // сами цифры (сканируем назад)
+        size_t digits_end = end;
+        while (end > 0 && std::isdigit(static_cast<unsigned char>(s[end - 1]))) --end;
+
+        if (digits_end > end) {                     // цифры действительно были
+            // пробелы между цифрами и '|'
+            while (end > 0 && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+
+            // открывающий '|'
+            if (end > 0 && s[end - 1] == '|') {
+                size_t cut = end - 1;               // позиция '|'
+                // пробелы перед '|'
+                while (cut > 0 && std::isspace(static_cast<unsigned char>(s[cut - 1]))) --cut;
+                return s.substr(0, cut);
+            }
+        }
+    }
+
+    return s; // шаблон не найден — вернуть как есть
 }
 
 static std::string ToLowerAsciiCopy(std::string value)
@@ -2112,13 +2556,17 @@ static void PostIcyStationNameFromMetadata(const std::map<std::string, std::stri
 // Function to get metadata from format context
 void update_stream_metadata() {
 
-    if (!formatCtx) return;
+    AVFormatContext* const context = formatCtx;
+    if (!context) return;
+    const unsigned long generation = g_playbackGeneration.load();
+    const std::wstring stationUrl = context->url ? utf8_to_wstring(context->url) : L"";
 
     std::string meta;
-    print_and_check_all_metadata(formatCtx, meta);
+    print_and_check_all_metadata(context, meta);
     
     if (meta.empty()) return;
     if (oldmeta == meta) return;
+    oldmeta = meta;
 	//всё, что не нужно, удаляем
     std::vector<std::string> patterns = { "Now Playing: ",
                                           " *** www.ipmusic.ch",
@@ -2128,14 +2576,15 @@ void update_stream_metadata() {
                                         };
 
     remove_patterns(meta, patterns, true); // true — удалить все вхождения
-	// заменяем " ," на " - "
-    replace_all(meta, " ,", " - ");
+    static const std::regex whitespaceBeforeComma(R"([ \t]+,)");
+    meta = std::regex_replace(meta, whitespaceBeforeComma, ",");
     // заменяем "[," на "["
 	replace_all(meta, "[,", "[");
 
-    oldmeta = meta;
     meta = decode_icy_metadata(meta);
     std::string new_metadata;
+    std::string parsedArtist;
+    std::string parsedTitle;
 
     //LogToUI(meta);
     
@@ -2175,12 +2624,16 @@ void update_stream_metadata() {
         };
 
     // find StreamTitle
-    new_metadata = find_value("StreamTitle");
+    new_metadata = TrimAscii(find_value("StreamTitle"));
+    if (new_metadata.find_first_not_of(" -") == std::string::npos) new_metadata.clear();
+    const bool combinedStreamTitle = !new_metadata.empty();
 
     // If not found, try ARTIST and TITLE
     if (new_metadata.empty()) {
-        std::string artist = find_value("ARTIST");
-        std::string title = find_value("TITLE");
+        auto& artist = parsedArtist;
+        auto& title = parsedTitle;
+        artist = find_value("ARTIST");
+        title = find_value("TITLE");
         if (artist.empty() || title.empty()) {
             for (const auto& pair : meta_map) {
                 const std::string& key = pair.first;
@@ -2203,10 +2656,6 @@ void update_stream_metadata() {
         }
 
     }
-    else if (new_metadata.size() < 5){
-
-		new_metadata.clear(); // too short to be valid  
-    }
 
     if (new_metadata.empty()) {
 
@@ -2215,7 +2664,8 @@ void update_stream_metadata() {
         if (pos != std::string::npos) {
             pos += key.size();
             auto end = meta.find('\n', pos);
-            new_metadata = meta.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+            parsedTitle = meta.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+            new_metadata = parsedTitle;
         }
 
 		key = "artist = ";
@@ -2223,21 +2673,24 @@ void update_stream_metadata() {
         if (pos != std::string::npos) {
             pos += key.size();
             auto end = meta.find('\n', pos);
-            std::string artist = meta.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
-            if (!artist.empty()) {
+            parsedArtist = meta.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+            if (!parsedArtist.empty()) {
                 if (!new_metadata.empty()) {
-                    new_metadata = artist + " - " + new_metadata;
+                    new_metadata = parsedArtist + " - " + new_metadata;
                 }
                 else {
-                    new_metadata = artist;
+                    new_metadata = parsedArtist;
                 }
             }
 		}
     }
 
     if (!new_metadata.empty()) {
+        if (parsedArtist.empty()) NormalizePlusEncodedTrackMetadata(new_metadata);
         //1.
-        while (new_metadata[0] == '-' || new_metadata[0] == ' ')  new_metadata.erase(new_metadata.begin());
+        while (!new_metadata.empty() && (new_metadata.front() == '-' || new_metadata.front() == ' ')) {
+            new_metadata.erase(new_metadata.begin());
+        }
 
         if (new_metadata.empty()) return;
 
@@ -2245,64 +2698,42 @@ void update_stream_metadata() {
         new_metadata = remove_prefix(new_metadata);//потом добавить удаление других шаблонов, если будут замечены
 
         new_metadata = std::regex_replace(new_metadata, std::regex("—"), "-");
+        if (combinedStreamTitle &&
+            (stationUrl == L"https://stream.radioclub80.cl:8042/baladas80.ogg" ||
+             stationUrl == L"http://stream.radioclub80.cl:8042/baladas80.ogg") &&
+            new_metadata.find(" - ") == std::string::npos) {
+            static const std::regex artistTitleYear(R"(^([^,\s][^,]*),[ \t]*([^,\s].*,[ \t]*[0-9]{4})[ \t]*$)");
+            std::smatch parts;
+            if (std::regex_match(new_metadata, parts, artistTitleYear)) {
+                new_metadata = parts[1].str() + " - " + parts[2].str();
+            }
+        }
 		new_metadata = CollapseRepeatedTrailingTitle(new_metadata);// удаляем повторяющуюся часть ("Artist - Title - Title" -> "Artist - Title")
         std::wstring decoded_metadata = DecodeMetadataToWideString(new_metadata);
         if (decoded_metadata.empty()) return;
         std::string normalized_metadata = wstring_to_utf8(decoded_metadata);
        
-        if (current_metadata != normalized_metadata) {
-            // Обновляем текущий трек
-            current_metadata = normalized_metadata;
-            current_track = normalized_metadata;
-            //ограничиваем до 100
-            track_history.size() >= 100 ?
-				track_history.pop_back() : void();  
+        const bool appendHistory = current_metadata != normalized_metadata;
+        if (appendHistory) current_metadata = normalized_metadata;
 
-            // Добавляем НОВЫЙ трек в контейнер
-            track_history.insert(track_history.begin(), normalized_metadata);
-
-            // Recording
-            if (g_is_recording.load()) {
-                // находится в file_recording.cpp
-                StopRecording();
+        StationTrack track;
+        track.artist = DecodeMetadataToWideString(parsedArtist);
+        if (track.artist.empty()) {
+            const size_t separator = decoded_metadata.find(L" - ");
+            if (separator != std::wstring::npos && separator > 0 && separator + 3 < decoded_metadata.size()) {
+                track.artist = decoded_metadata.substr(0, separator);
+                track.title = decoded_metadata.substr(separator + 3);
             }
-            if (g_rec_semafor.load()) {
-                // находится в file_recording.cpp
-                StartRecording();
+            else track.title = decoded_metadata;
+        }
+        else {
+            track.title = DecodeMetadataToWideString(parsedTitle);
+        }
+        if (g_hMainWnd) {
+            auto* payload = new TrackMetadataPayload{ std::move(decoded_metadata), stationUrl, std::move(track), appendHistory };
+            if (!PostMessageW(g_hMainWnd, WM_APP_METADATA_UPDATED, generation, reinterpret_cast<LPARAM>(payload))) {
+                delete payload;
             }
-            
-            const std::wstring& ss = decoded_metadata;
-            PostUiWideMessage(WM_APP_METADATA_UPDATED, ss);
-
-            //добавляем название трека для поиска изображения из интернета
-            if (!ss.empty()) {
-                EnterCriticalSection(&g_url_vec_cs);
-                vec_url.push_back(ss);
-                LeaveCriticalSection(&g_url_vec_cs);
-
-                // Обновляем UI
-                HWND hList = GetDlgItem(g_hMainWnd, IDC_LIST2);
-              
-                if (hList) {
-                    // Добавляем элемент
-                    SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)ss.c_str());
-
-                    int textWidthPx = MeasureListBoxTextWidthPx(hList, ss);
-                    if (textWidthPx > alwaysVisibleExtent) {
-                        int currentExtent = static_cast<int>(SendMessageW(hList, LB_GETHORIZONTALEXTENT, 0, 0));
-                        int newExtent = (std::min)(textWidthPx, maxVisibleExtent);
-                        if (newExtent > currentExtent) {
-                            SendMessageW(hList, LB_SETHORIZONTALEXTENT, (WPARAM)newExtent, 0);
-                        }
-                    }
-
-                    SendMessageW(hList, LB_SETCURSEL, 0, 0);
-                    SendMessageW(hList, LB_SETTOPINDEX, 0, 0);
-                    InvalidateRect(hList, NULL, TRUE);
-                    UpdateWindow(hList);
-                }
-            }
-
         }
     }
 }
@@ -2411,6 +2842,9 @@ void PlaybackLoop(AVFormatContext*& formatCtx,
     auto playback_start = std::chrono::steady_clock::now();
     auto last_elapsed_update = playback_start;
     auto lastDecodedAudioOutput = playback_start;
+    constexpr double kStationArtworkDelaySeconds = 10.0;
+    double renderedAudioSeconds = 0.0;
+    bool stationArtworkDuePosted = false;
     bool reconnectAttemptsResetAfterStablePlayback = false;
     constexpr auto kStablePlaybackBeforeReconnectReset = std::chrono::seconds(5);
     constexpr auto kCodecErrorStormBeforeReconnect = std::chrono::seconds(5);
@@ -2945,7 +3379,8 @@ void PlaybackLoop(AVFormatContext*& formatCtx,
                         // Добавляем в очередь для записи
                         if (!raw_audio_data.empty()) {
                             // находится в file_recording.cpp
-                            PushRecordingAudio(std::move(raw_audio_data), frame_sample_rate, frame_channels);
+                            PushRecordingAudio(std::move(raw_audio_data), frame_sample_rate,
+                                frame_channels, radioUrl, playbackGeneration);
                         }
                     }
 
@@ -3029,7 +3464,7 @@ void PlaybackLoop(AVFormatContext*& formatCtx,
 
                         if (g_enableLufsGainNormalizer) {
                             ApplyLufsGainNormalizer(audio_data, static_cast<size_t>(converted_count),
-                                pwfx->nChannels, static_cast<int>(pwfx->nSamplesPerSec));
+                                pwfx->nChannels, static_cast<int>(pwfx->nSamplesPerSec), playbackGeneration);
                         }
 
                         if (g_enableSpeechIntelligibilityCompressor) {
@@ -3210,7 +3645,16 @@ void PlaybackLoop(AVFormatContext*& formatCtx,
                                 int offset = samples_written * pwfx->nChannels * sizeof(float);
                                 memcpy(pData, converted_buffer + offset, bytes_to_copy);
 
-                                renderClient->ReleaseBuffer(to_write, 0);
+                                const HRESULT releaseResult = renderClient->ReleaseBuffer(to_write, 0);
+                                if (!stationArtworkDuePosted && SUCCEEDED(releaseResult) && pwfx->nSamplesPerSec > 0) {
+                                    renderedAudioSeconds += static_cast<double>(to_write) / pwfx->nSamplesPerSec;
+                                    if (renderedAudioSeconds >= kStationArtworkDelaySeconds && g_hMainWnd) {
+                                        auto* sourceUrl = new std::wstring(utf8_to_wstring(radioUrl));
+                                        stationArtworkDuePosted = PostMessageW(g_hMainWnd, WM_APP_STATION_ARTWORK_DUE,
+                                            playbackGeneration, reinterpret_cast<LPARAM>(sourceUrl)) != FALSE;
+                                        if (!stationArtworkDuePosted) delete sourceUrl;
+                                    }
+                                }
 
                                 if (showcqt_running.load()) {
                                     const float* showcqt_data = audio_data + (size_t)samples_written * pwfx->nChannels;
@@ -3362,13 +3806,16 @@ void CleanupShowCQT() {
     showcqt_running.store(false);
 }
 
+void ClearShowCQTAudioBuffer()
+{
+    std::lock_guard<std::mutex> lock(showcqt_mutex);
+    showcqt_audio_buffer.clear();
+    showcqt_audio_read_pos = 0;
+}
+
 void SetShowCQTProcessingEnabled(bool enabled) {
     showcqt_processing_enabled.store(enabled, std::memory_order_relaxed);
-    if (!enabled) {
-        std::lock_guard<std::mutex> lock(showcqt_mutex);
-        showcqt_audio_buffer.clear();
-        showcqt_audio_read_pos = 0;
-    }
+    if (!enabled) ClearShowCQTAudioBuffer();
 }
 
 // Эта функция будет вызываться ИЗ потока ShowCQTTh
@@ -3447,6 +3894,48 @@ static bool InitShowCQTFilterGraph(int sample_rate) {
 
     return true;
 }
+SpectrumStyle GetShowCQTStyle()
+{
+    return showcqt_style.load(std::memory_order_relaxed);
+}
+
+void SetShowCQTStyle(SpectrumStyle style)
+{
+    showcqt_style.store(style, std::memory_order_relaxed);
+}
+
+void SetShowCQTCompactMode(bool compact)
+{
+    showcqt_compact_mode.store(compact, std::memory_order_relaxed);
+}
+
+static void DrawFluentSpectrum(SDL_Renderer* renderer, const AVFrame& frame, int width, int height)
+{
+    // The ShowCQT luma plane already contains the frequency bars.
+    constexpr int maxBars = 144;
+    const int barCount = (std::min)({ maxBars, frame.width, width / 2 });
+    SDL_Rect bars[maxBars];
+    int count = 0;
+    for (int i = 0; i < barCount; ++i) {
+        const int leftSample = i * frame.width / barCount;
+        const int rightSample = (i + 1) * frame.width / barCount;
+        int top = 0;
+        for (; top < frame.height; ++top) {
+            const uint8_t* luma = frame.data[0] + top * frame.linesize[0];
+            if (std::any_of(luma + leftSample, luma + rightSample, [](uint8_t pixel) { return pixel > 36; })) break;
+        }
+        const int barHeight = (frame.height - top) * height / frame.height;
+        if (barHeight == 0) continue;
+        const int x = i * width / barCount;
+        const int stride = (i + 1) * width / barCount - x;
+        bars[count++] = { x, height - barHeight, (std::max)(1, stride * 2 / 3), barHeight };
+    }
+    SDL_SetRenderDrawColor(renderer, 12, 22, 24, 255);
+    SDL_RenderClear(renderer);
+    SDL_SetRenderDrawColor(renderer, 111, 182, 189, 255);
+    SDL_RenderFillRects(renderer, bars, count);
+}
+
 // Поток, который управляет всем жизненным циклом SDL
 void ShowCQTThread() {
 
@@ -3470,13 +3959,12 @@ void ShowCQTThread() {
         // обработка ошибки
     }
     HWND hwndSDL = wmInfo.info.win.window;
-    // получаем координаты контрола в экранной системе координат
-    RECT rc;
-    GetWindowRect(hSSdl, &rc);
-    int targetX = rc.left;
-    int targetY = rc.top;
-    int targetW = rc.right - rc.left;
-    int targetH = rc.bottom - rc.top;
+    RECT rc = {};
+    GetClientRect(hSSdl, &rc);
+    bool compact = showcqt_compact_mode.load(std::memory_order_relaxed);
+    bool segments = GetShowCQTStyle() == SpectrumStyle::Segments;
+    int targetW = (std::max)(1, static_cast<int>(rc.right));
+    int targetH = (std::max)(1, static_cast<int>(rc.bottom));
     // сделаем SDL-окно дочерним контролу (встраивание)
     SetParent(hwndSDL, hSSdl);
     SetWindowLong(hwndSDL, GWL_STYLE, WS_CHILD | WS_VISIBLE);
@@ -3492,6 +3980,21 @@ void ShowCQTThread() {
         return;
     }
     SDL_RenderSetLogicalSize(showcqt_renderer, targetW, targetH);
+    FluentCornerMask spectrumCorners;
+    COLORREF surfaceColor = g_fluentSurfaceColor.load(std::memory_order_relaxed);
+    int cornerRadius = MulDiv(kFluentMediaCornerRadius, GetDpiForWindow(hSSdl), 96);
+    const auto presentSpectrum = [&] {
+        if (!compact) {
+            BlendFluentCorners(showcqt_renderer, spectrumCorners, targetW, targetH, cornerRadius, surfaceColor);
+        }
+        SDL_RenderPresent(showcqt_renderer);
+    };
+    const auto clearSpectrum = [&] {
+        SDL_SetRenderDrawColor(showcqt_renderer, segments ? 12 : 0, segments ? 22 : 0, segments ? 24 : 0, 255);
+        SDL_RenderClear(showcqt_renderer);
+        presentSpectrum();
+    };
+    clearSpectrum();
 
     showcqt_texture = SDL_CreateTexture(showcqt_renderer, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, SHOWCQT_WIDTH, SHOWCQT_HEIGHT);
     if (!showcqt_texture) {
@@ -3523,9 +4026,7 @@ void ShowCQTThread() {
     }
 
     if (!InitShowCQTFilterGraph(current_initialized_rate)) {
-
         showcqt_running.store(false);
-        return;
     }
 
     while (showcqt_running.load()) {
@@ -3563,6 +4064,12 @@ void ShowCQTThread() {
             continue;
         }
 
+        const bool nextCompact = showcqt_compact_mode.load(std::memory_order_relaxed);
+        const bool nextSegments = GetShowCQTStyle() == SpectrumStyle::Segments;
+        bool clear = compact != nextCompact || segments != nextSegments;
+        compact = nextCompact;
+        segments = nextSegments;
+
         RECT parentClient = {};
         if (GetClientRect(hSSdl, &parentClient)) {
             const int parentW = parentClient.right - parentClient.left;
@@ -3570,12 +4077,18 @@ void ShowCQTThread() {
             if (parentW > 0 && parentH > 0 && (parentW != targetW || parentH != targetH)) {
                 targetW = parentW;
                 targetH = parentH;
+                SDL_SetWindowSize(showcqt_window, targetW, targetH);
                 SetWindowPos(hwndSDL, HWND_TOP, 0, 0, targetW, targetH,
                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
-                SDL_SetWindowSize(showcqt_window, targetW, targetH);
                 SDL_RenderSetLogicalSize(showcqt_renderer, targetW, targetH);
+                cornerRadius = MulDiv(kFluentMediaCornerRadius, GetDpiForWindow(hSSdl), 96);
+                clear = true;
             }
         }
+        const COLORREF nextSurfaceColor = g_fluentSurfaceColor.load(std::memory_order_relaxed);
+        if (!compact && surfaceColor != nextSurfaceColor) clear = true;
+        surfaceColor = nextSurfaceColor;
+        if (clear) clearSpectrum();
 
         // 2. Check if it's time to render a new frame
         const double now = (double)SDL_GetTicks();
@@ -3643,14 +4156,19 @@ void ShowCQTThread() {
                     }
                     else if (frame_filled && showcqt_filter_graph && av_buffersrc_add_frame(showcqt_buffersrc, audio_frame) >= 0) {
                         while (av_buffersink_get_frame(showcqt_buffersink, showcqt_frame) >= 0) {
-                            SDL_UpdateYUVTexture(showcqt_texture, NULL,
-                                showcqt_frame->data[0], showcqt_frame->linesize[0],
-                                showcqt_frame->data[1], showcqt_frame->linesize[1],
-                                showcqt_frame->data[2], showcqt_frame->linesize[2]);
-
-                            SDL_RenderClear(showcqt_renderer);
-                            SDL_RenderCopy(showcqt_renderer, showcqt_texture, NULL, NULL);
-                            SDL_RenderPresent(showcqt_renderer);
+                            if (segments) {
+                                DrawFluentSpectrum(showcqt_renderer, *showcqt_frame, targetW, targetH);
+                            }
+                            else {
+                                SDL_UpdateYUVTexture(showcqt_texture, NULL,
+                                    showcqt_frame->data[0], showcqt_frame->linesize[0],
+                                    showcqt_frame->data[1], showcqt_frame->linesize[1],
+                                    showcqt_frame->data[2], showcqt_frame->linesize[2]);
+                                SDL_SetRenderDrawColor(showcqt_renderer, 0, 0, 0, 255);
+                                SDL_RenderClear(showcqt_renderer);
+                                SDL_RenderCopy(showcqt_renderer, showcqt_texture, NULL, NULL);
+                            }
+                            presentSpectrum();
 
                             av_frame_unref(showcqt_frame);
                         }

@@ -2,6 +2,7 @@
 
 #include "IRPFFmpeg.h"
 #include "language_manager.h"
+#include "ui_icons.h"
 
 #include <algorithm>
 #include <cmath>
@@ -244,18 +245,7 @@ HICON CreateEqualizerGlyphIcon(int size)
     graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-    Gdiplus::FontFamily iconFamily(L"Segoe Fluent Icons");
-    const Gdiplus::REAL fontSize = static_cast<Gdiplus::REAL>(size) * 0.76f;
-    Gdiplus::Font iconFont(&iconFamily, fontSize, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-
-    Gdiplus::StringFormat format;
-    format.SetAlignment(Gdiplus::StringAlignmentCenter);
-    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-
-    Gdiplus::RectF rect(0.0f, 0.0f, static_cast<Gdiplus::REAL>(size), static_cast<Gdiplus::REAL>(size));
-    Gdiplus::SolidBrush brush(Gdiplus::Color(255, 24, 74, 124));
-    graphics.DrawString(L"\uE9E9", -1, &iconFont, rect, &format, &brush);
+    DrawUiIcon(graphics, { 0, 0, size, size }, L'\uE9E9', size * 0.76f, RGB(24, 74, 124));
     graphics.Flush(Gdiplus::FlushIntentionFlush);
 
     HICON icon = nullptr;
