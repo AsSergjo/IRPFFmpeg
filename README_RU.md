@@ -8,7 +8,7 @@ FFmpeg декодирует звук для воспроизведения бе�
 
 Проект сделан как легкое Win32-приложение на C++17: без Electron, без браузерной оболочки, с отдельным загрузчиком для аккуратной работы с FFmpeg/SDL2 DLL.
 
-[Короткое видео с работой IRPFFmpeg на YouTube](https://youtu.be/AuAjhOTRdEU).
+[Короткое видео с работой IRPFFmpeg на YouTube](https://youtu.be/X2e2nDBxn6Y).
 
 ![Обычный режим IRPFFmpeg](normal_mode.png)
 

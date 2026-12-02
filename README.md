@@ -8,7 +8,7 @@ FFmpeg decodes audio for playback without re-encoding it. The player processes t
 
 The project is a lightweight C++17 Win32 application: no Electron, no browser shell, with a separate launcher that prepares the FFmpeg/SDL2 DLL environment.
 
-[Watch a short IRPFFmpeg demo on YouTube](https://youtu.be/AuAjhOTRdEU).
+[Watch a short IRPFFmpeg demo on YouTube](https://youtu.be/X2e2nDBxn6Y).
 
 ![IRPFFmpeg normal mode](normal_mode.png)
 
