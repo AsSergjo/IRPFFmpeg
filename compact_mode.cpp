@@ -374,6 +374,7 @@ static void SaveNormalControlLayout(HWND hDlg)
         IDC_PLAYLIST_REFRESH,
         IDC_PLAYLIST_LABEL,
         IDC_FOLDER_LIST,
+        IDC_LOCAL_SEEK,
         IDC_FOLDER_ADD,
         IDC_FOLDER_BACK,
         IDC_FOLDER_REFRESH,

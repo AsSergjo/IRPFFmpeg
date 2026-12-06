@@ -615,6 +615,31 @@ static std::string OldUrlImage;
 
 static constexpr uintmax_t COVER_CACHE_MAX_BYTES = 30ull * 1024ull * 1024ull;
 static const wchar_t* COVER_CACHE_DIR = L"cover_cache";
+
+static std::wstring TrimWideCopy(const std::wstring& text)
+{
+    const size_t first = text.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos)
+        return L"";
+
+    const size_t last = text.find_last_not_of(L" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+static std::wstring TrackArtworkSearchQuery(std::wstring artist, std::wstring title)
+{
+    const auto quote = [](std::wstring& phrase) {
+        std::replace(phrase.begin(), phrase.end(), L'"', L' ');
+        phrase = TrimWideCopy(phrase);
+        if (!phrase.empty()) phrase = L"\"" + phrase + L"\"";
+    };
+    quote(artist);
+    quote(title);
+    if (artist.empty()) return title;
+    if (title.empty()) return artist;
+    return artist + L" " + title;
+}
+
 static bool TryImageSearch(const std::wstring& name, bool stationArtwork, int maxCandidates,
     const std::function<bool()>& wanted, const std::function<bool(const std::wstring&)>& useImage,
     std::string& lastImage)
@@ -624,8 +649,8 @@ static bool TryImageSearch(const std::wstring& name, bool stationArtwork, int ma
     const std::string url = stationArtwork
         ? "https://www.bing.com/images/async?q=" + encoded +
             "%20logo%20radio&first=1&count=35&relp=35&scenario=ImageBasicHover"
-        : "https://www.bing.com/images/search?q=%2bsong%20cover%20'" + encoded +
-            "'&form=HDRSC3&first=1&qft=+filterui:aspect-square";
+        : "https://www.bing.com/images/search?q=" + encoded +
+            "%20cover%20art&form=HDRSC3&first=1&qft=+filterui:aspect-square";
 
     std::wstring headers =
         L"Accept: text/html,application/xhtml+xml\r\n"
@@ -775,10 +800,27 @@ static LocalArtworkImage NormalizeLocalArtwork(IWICImagingFactory* factory, std:
     return { std::move(bytes), outW, outH };
 }
 
+static std::wstring LocalArtworkOriginalTitle(const std::wstring& title)
+{
+    const size_t start = title.find_last_of(L"([");
+    if (start == std::wstring::npos || !start || start + 1 >= title.size() ||
+        title.back() != (title[start] == L'(' ? L')' : L']')) return {};
+    auto suffix = wstring_to_utf8(title.substr(start + 1, title.size() - start - 2));
+    std::transform(suffix.begin(), suffix.end(), suffix.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (!ContainsArtistPhrase(suffix, "remix") && !ContainsArtistPhrase(suffix, "mix") &&
+        !ContainsArtistPhrase(suffix, "edit")) return {};
+    const auto end = title.find_last_not_of(L" \t\r\n", start - 1);
+    return end == std::wstring::npos ? std::wstring{} : title.substr(0, end + 1);
+}
+
 LocalArtworkCandidates FindLocalArtworkCandidates(const std::wstring& artist, const std::wstring& title,
-    const std::wstring& album, const std::function<bool()>& wanted)
+    const std::wstring& album, const std::function<bool()>& wanted, LocalArtworkSearch search)
 {
     LocalArtworkCandidates result;
+    const bool original = search == LocalArtworkSearch::OriginalVersion;
+    const auto searchTitle = original ? LocalArtworkOriginalTitle(title) : title;
+    if (artist.empty() || searchTitle.empty() || !wanted()) return result;
     const auto addUrl = [&](const std::wstring& url) {
         if (url.compare(0, 8, L"https://") == 0 &&
             std::find(result.urls.begin(), result.urls.end(), url) == result.urls.end()) {
@@ -786,13 +828,12 @@ LocalArtworkCandidates FindLocalArtworkCandidates(const std::wstring& artist, co
         }
         return false;
     };
-    const auto term = url_encode_itunes(wstring_to_utf8(artist + L" " + title));
+    const auto term = url_encode_itunes(wstring_to_utf8(artist + L" " + searchTitle));
     const auto catalog = utf8_to_wstring("https://itunes.apple.com/search?term=" + term + "&media=music&entity=song&limit=25");
-    addUrl(ParseITunesArtworkFiltered(SimpleHttpGet(catalog, wanted, 1024 * 1024), artist, title, &album));
+    addUrl(ParseITunesArtworkFiltered(SimpleHttpGet(catalog, wanted, 1024 * 1024), artist, searchTitle, &album));
     if (!wanted()) return {};
     std::string lastImage;
-    const auto query = artist + L" - " + title + (album.empty() ? L"" : L" " + album);
-    TryImageSearch(query, false, 24, wanted, addUrl, lastImage);
+    TryImageSearch(TrackArtworkSearchQuery(artist, searchTitle), false, 24, wanted, addUrl, lastImage);
     return result;
 }
 
@@ -812,16 +853,6 @@ LocalArtworkImage LoadNextLocalArtwork(LocalArtworkCandidates& candidates, const
         if (!image.jpeg.empty()) return image;
     }
     return {};
-}
-
-static std::wstring TrimWideCopy(const std::wstring& text)
-{
-    const size_t first = text.find_first_not_of(L" \t\r\n");
-    if (first == std::wstring::npos)
-        return L"";
-
-    const size_t last = text.find_last_not_of(L" \t\r\n");
-    return text.substr(first, last - first + 1);
 }
 
 static std::wstring NormalizeCoverCacheKey(const std::wstring& trackName)
@@ -1608,9 +1639,16 @@ static void LoadPlaybackArtwork()
                 IsCurrentCoverRequest(cover) && DownloadCoverToCurrentAndCache(imageUrl, cover);
         }
         if (!found && IsCurrentCoverRequest(cover)) {
+            std::wstring query = cover.name;
+            if (!cover.stationArtwork) {
+                const auto separator = query.find(L" - ");
+                query = separator == std::wstring::npos
+                    ? TrackArtworkSearchQuery({}, std::move(query))
+                    : TrackArtworkSearchQuery(query.substr(0, separator), query.substr(separator + 3));
+            }
             std::string lastStationImage;
             auto& lastImage = cover.stationArtwork ? lastStationImage : OldUrlImage;
-            found = TryImageSearch(cover.name, cover.stationArtwork, cover.stationArtwork ? 5 : 0,
+            found = TryImageSearch(query, cover.stationArtwork, cover.stationArtwork ? 5 : 0,
                 [&] { return IsCurrentCoverRequest(cover); }, [&](const std::wstring& imageUrl) {
                     return is_image_url_valid(imageUrl, cover.stationArtwork ? 0 : 35000) &&
                         IsCurrentCoverRequest(cover) && DownloadCoverToCurrentAndCache(imageUrl, cover);

@@ -70,7 +70,6 @@ constexpr int LUFS_NORMALIZER_MAX_CHANNELS = 8;
 constexpr size_t LUFS_NORMALIZER_MAX_BLOCKS = 300;
 constexpr size_t LUFS_NORMALIZER_FAST_BLOCKS = 3;
 constexpr size_t LUFS_NORMALIZER_SILENCE_RESET_BLOCKS = 5;
-constexpr float g_referenceLufs = -9.00f;
 
 struct LufsBlock {
     double energy = 0.0;
@@ -246,7 +245,7 @@ void RecomputeGatedLufs()
         MeanSquareToLufs(gated_energy / static_cast<double>(gated_frames));
     st.current_lufs = static_cast<float>(gated_lufs);
     st.desired_gain_db =
-        std::clamp(g_referenceLufs - st.current_lufs, -12.0f, 8.0f);
+        std::clamp(kLoudnessTargetLufs - st.current_lufs, kLoudnessMinGainDb, kLoudnessMaxGainDb);
 }
 
 void PushLufsNormalizerBlock(double energy_sum, uint64_t frames)
@@ -526,12 +525,12 @@ void ApplyLufsGainNormalizer(float* buffer, size_t frames, int channels, int sam
         const float unguarded_output_lufs =
             g_lufs_normalizer.fast_lufs + target_gain_db;
         if (unguarded_output_lufs >
-            g_referenceLufs + kFastGuardTriggerMarginLu) {
+            kLoudnessTargetLufs + kFastGuardTriggerMarginLu) {
             const float fast_gain_ceiling_db = std::clamp(
-                g_referenceLufs + kFastGuardOutputMarginLu -
+                kLoudnessTargetLufs + kFastGuardOutputMarginLu -
                     g_lufs_normalizer.fast_lufs,
-                -12.0f,
-                8.0f);
+                kLoudnessMinGainDb,
+                kLoudnessMaxGainDb);
             if (fast_gain_ceiling_db < target_gain_db) {
                 target_gain_db = fast_gain_ceiling_db;
                 fast_guard_active = true;

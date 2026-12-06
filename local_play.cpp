@@ -12,10 +12,14 @@
 #include <wrl/client.h>
 #include <atomic>
 #include <array>
+#include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <system_error>
+#include <unordered_map>
 
 #pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "ole32.lib")
@@ -32,10 +36,27 @@ bool SameLocalPath(const std::wstring& first, const std::wstring& second)
     return CompareStringOrdinal(first.c_str(), -1, second.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
+bool IsLocalTrackMissing(const std::wstring& path)
+{
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
 bool SupportsLocalCoverEditing(const std::wstring& path)
 {
     const auto ext = fs::path(path).extension().wstring();
     return _wcsicmp(ext.c_str(), L".mp3") == 0 || _wcsicmp(ext.c_str(), L".flac") == 0;
+}
+
+static auto LocalBrowseOrder(const std::wstring& folder)
+{
+    const size_t nameOffset = folder.size() + (folder.back() != L'\\' && folder.back() != L'/');
+    return [nameOffset](const std::wstring& left, const std::wstring& right) {
+        const int logical = StrCmpLogicalW(left.c_str() + nameOffset, right.c_str() + nameOffset);
+        return logical != 0 ? logical < 0 : left < right;
+    };
 }
 
 bool LocalTrackQueue::CanStep(int direction) const
@@ -47,6 +68,27 @@ bool LocalTrackQueue::CanStep(int direction) const
 const std::wstring* LocalTrackQueue::Current() const
 {
     return index >= 0 && static_cast<size_t>(index) < files.size() ? &files[index] : nullptr;
+}
+
+void LocalTrackQueue::RefreshFromScan(const std::wstring& scannedFolder,
+    const std::vector<std::wstring>& sortedFiles)
+{
+    const auto* current = Current();
+    if (!current || removed || folder.empty() || !SameLocalPath(folder, scannedFolder)) return;
+
+    auto updated = sortedFiles;
+    auto position = std::find(updated.begin(), updated.end(), *current);
+    if (position == updated.end()) {
+        position = std::find_if(updated.begin(), updated.end(),
+            [&](const auto& path) { return SameLocalPath(path, *current); });
+    }
+    if (position == updated.end()) {
+        // The open file can still be playing even if it is no longer listed on disk.
+        position = updated.insert(std::lower_bound(updated.begin(), updated.end(), *current,
+            LocalBrowseOrder(folder)), *current);
+    }
+    index = static_cast<int>(position - updated.begin());
+    files = std::move(updated);
 }
 
 static void ScanFolder(LocalLibraryUpdate& result, const std::wstring& restoreRoot,
@@ -102,11 +144,7 @@ static void ScanFolder(LocalLibraryUpdate& result, const std::wstring& restoreRo
     }
     if (token.load() != revision) return;
 
-    const size_t nameOffset = folder.size() + (folder.back() != L'\\' && folder.back() != L'/');
-    const auto byName = [nameOffset](const auto& left, const auto& right) {
-        const int logical = StrCmpLogicalW(left.c_str() + nameOffset, right.c_str() + nameOffset);
-        return logical != 0 ? logical < 0 : left < right;
-    };
+    const auto byName = LocalBrowseOrder(folder);
     std::sort(result.folders.begin(), result.folders.end(), byName);
     std::sort(result.files.begin(), result.files.end(), byName);
 }
@@ -140,8 +178,45 @@ struct InputFile {
         if (stream < 0 || !codec) return false;
         if (!decode) return true;
         decoder = avcodec_alloc_context3(codec);
-        return decoder && avcodec_parameters_to_context(decoder, format->streams[stream]->codecpar) >= 0 &&
-            avcodec_open2(decoder, codec, nullptr) >= 0;
+        if (!decoder || avcodec_parameters_to_context(decoder, format->streams[stream]->codecpar) < 0) return false;
+        decoder->pkt_timebase = format->streams[stream]->time_base;
+        return avcodec_open2(decoder, codec, nullptr) >= 0;
+    }
+
+    int64_t DurationMs() const
+    {
+        const auto* audio = format->streams[stream];
+        if (audio->duration > 0) return av_rescale_q(audio->duration, audio->time_base, { 1, 1000 });
+        return format->duration > 0 ? av_rescale(format->duration, 1000, AV_TIME_BASE) : 0;
+    }
+
+    int64_t StreamStart() const
+    {
+        const auto* audio = format->streams[stream];
+        if (audio->start_time != AV_NOPTS_VALUE) return audio->start_time;
+        return format->start_time == AV_NOPTS_VALUE ? 0 :
+            av_rescale_q(format->start_time, { 1, AV_TIME_BASE }, audio->time_base);
+    }
+
+    bool Seek(int64_t startMs)
+    {
+        const auto base = format->streams[stream]->time_base;
+        // Give compressed audio a short preroll before the first sample we actually play.
+        const auto preroll = StreamStart() + av_rescale_q((std::max)(int64_t{}, startMs - 250), { 1, 1000 }, base);
+        if (avformat_seek_file(format, stream, INT64_MIN, preroll, preroll, 0) < 0 &&
+            av_seek_frame(format, stream, preroll, AVSEEK_FLAG_BACKWARD) < 0) return false;
+        avcodec_flush_buffers(decoder);
+        return true;
+    }
+
+    int64_t SamplesBefore(const AVFrame& frame, int64_t positionMs) const
+    {
+        if (frame.best_effort_timestamp == AV_NOPTS_VALUE || frame.sample_rate <= 0) return -1;
+        const auto base = format->streams[stream]->time_base;
+        const auto target = StreamStart() + av_rescale_q_rnd(positionMs, { 1, 1000 }, base, AV_ROUND_UP);
+        const auto samples = av_rescale_q_rnd(target - frame.best_effort_timestamp, base,
+            { 1, frame.sample_rate }, AV_ROUND_UP);
+        return (std::max)(int64_t{}, samples);
     }
 
     std::wstring Tag(const char* key) const
@@ -158,14 +233,10 @@ struct InputFile {
         if (info.title.empty()) info.title = fs::path(path).stem().wstring();
         info.artist = Tag("artist");
         info.album = Tag("album");
-        int64_t duration = format->duration;
-        const auto* audio = format->streams[stream];
-        if (audio->duration > 0) {
-            duration = av_rescale_q(audio->duration, audio->time_base, { 1, AV_TIME_BASE });
-        }
-        if (duration > 0) {
+        info.durationMs = DurationMs();
+        if (info.durationMs > 0) {
             info.durationSeconds = static_cast<int>((std::min)(
-                av_rescale_rnd(duration, 1, AV_TIME_BASE, AV_ROUND_UP),
+                av_rescale_rnd(info.durationMs, 1, 1000, AV_ROUND_UP),
                 static_cast<int64_t>((std::numeric_limits<int>::max)())));
         }
         for (unsigned i = 0; i < format->nb_streams; ++i) {
@@ -266,18 +337,21 @@ bool CopyCoverBytes(HANDLE input, HANDLE output, uint64_t size, const std::funct
     return true;
 }
 
-LocalCoverStatus AddMp3Picture(HANDLE input, HANDLE output, uint64_t size, const LocalArtworkImage& image,
+LocalCoverStatus WriteMp3Picture(HANDLE input, HANDLE output, uint64_t size, const LocalArtworkImage& image,
     const std::function<bool()>& wanted)
 {
     uint8_t header[10]{};
     if (!ReadCoverBytes(input, header, sizeof(header))) return LocalCoverStatus::Failed;
     const bool hasId3 = std::memcmp(header, "ID3", 3) == 0;
     const int version = hasId3 ? header[3] : 3;
+    constexpr uint8_t kTagUnsync = 0x80;
+    constexpr uint8_t kFrameUnsync = 0x02;
+    constexpr uint8_t kDataLength = 0x01;
+    const bool tagUnsynced = version == 4 && header[5] == kTagUnsync;
     std::vector<uint8_t> oldTag;
     if (hasId3) {
-        // Leave the original frames and padding intact. Do not rewrite extended,
-        // globally unsynchronized or footer-bearing tags with this narrow writer.
-        if ((version != 3 && version != 4) || header[4] || header[5] ||
+        // v2.4 stores frame sizes after unsynchronization; v2.3 does not.
+        if ((version != 3 && version != 4) || header[4] || (header[5] && !tagUnsynced) ||
             ((header[6] | header[7] | header[8] | header[9]) & 0x80)) return LocalCoverStatus::Unsupported;
         const uint32_t tagSize = CoverNumber(header + 6, 7);
         if (tagSize > 16 * 1024 * 1024 || tagSize + sizeof(header) >= size)
@@ -285,38 +359,73 @@ LocalCoverStatus AddMp3Picture(HANDLE input, HANDLE output, uint64_t size, const
         oldTag.resize(tagSize);
         if (!ReadCoverBytes(input, oldTag.data(), tagSize)) return LocalCoverStatus::Failed;
         size -= tagSize + sizeof(header);
-        size_t offset = 0;
+        size_t offset = 0, kept = 0;
         while (offset < oldTag.size() && oldTag[offset] != 0) {
             if (oldTag.size() - offset < 10) return LocalCoverStatus::Unsupported;
             const auto* frame = oldTag.data() + offset;
-            if (std::memcmp(frame, "APIC", 4) == 0) return LocalCoverStatus::AlreadyPresent;
             if (version == 4 && ((frame[4] | frame[5] | frame[6] | frame[7]) & 0x80))
                 return LocalCoverStatus::Unsupported;
             const uint32_t frameSize = CoverNumber(frame + 4, version == 4 ? 7 : 8);
             if (frameSize > oldTag.size() - offset - 10) return LocalCoverStatus::Unsupported;
-            offset += 10 + frameSize;
+            bool front = false;
+            if (std::memcmp(frame, "APIC", 4) == 0) {
+                const int allowedFlags = version == 4 ? kFrameUnsync | kDataLength : 0;
+                if (frame[9] & ~allowedFlags) return LocalCoverStatus::Unsupported;
+                const size_t lengthBytes = (frame[9] & kDataLength) ? 4 : 0;
+                if (frameSize < lengthBytes + 4) return LocalCoverStatus::Unsupported;
+                const auto* picture = frame + 10 + lengthBytes;
+                // The ASCII MIME type and the picture type precede any escaped bytes.
+                const auto* end = frame + 10 + frameSize;
+                const auto* mimeEnd = std::find(picture + 1, end, uint8_t{});
+                if (end - mimeEnd < 2) return LocalCoverStatus::Unsupported;
+                front = mimeEnd[1] == 3;
+                if (front && (frame[8] & (version == 4 ? 0x10 : 0x20))) return LocalCoverStatus::Unsupported;
+            }
+            const size_t frameBytes = 10 + frameSize;
+            if (!front) {
+                if (kept != offset) std::memmove(oldTag.data() + kept, frame, frameBytes);
+                kept += frameBytes;
+            }
+            offset += frameBytes;
         }
         if (std::any_of(oldTag.begin() + offset, oldTag.end(), [](uint8_t c) { return c != 0; }))
             return LocalCoverStatus::Unsupported;
+        oldTag.resize(kept + oldTag.size() - offset);
+        std::fill(oldTag.begin() + kept, oldTag.end(), uint8_t{});
     }
     else if (!SetFilePointerEx(input, {}, nullptr, FILE_BEGIN)) return LocalCoverStatus::Failed;
 
     constexpr char mime[] = "image/jpeg";
-    const auto payloadSize = static_cast<uint32_t>(image.jpeg.size() + sizeof(mime) + 3);
-    std::vector<uint8_t> prefix{ 'I', 'D', '3', static_cast<uint8_t>(version), 0, 0 };
+    std::vector<uint8_t> picture{ 0 }; // Text encoding.
+    picture.reserve(image.jpeg.size() + sizeof(mime) + 3);
+    picture.insert(picture.end(), std::begin(mime), std::end(mime));
+    picture.insert(picture.end(), { 3, 0 }); // Front cover, empty description.
+    const auto rawSize = picture.size() + image.jpeg.size();
+    if (tagUnsynced) {
+        for (size_t i = 0; i < image.jpeg.size(); ++i) {
+            const auto byte = image.jpeg[i];
+            picture.push_back(byte);
+            if (byte == 0xff && (i + 1 == image.jpeg.size() ||
+                image.jpeg[i + 1] == 0 || image.jpeg[i + 1] >= 0xe0)) picture.push_back(0);
+        }
+    }
+    else {
+        picture.insert(picture.end(), image.jpeg.begin(), image.jpeg.end());
+    }
+    const auto payloadSize = static_cast<uint32_t>(picture.size());
+    std::vector<uint8_t> prefix{ 'I', 'D', '3', static_cast<uint8_t>(version), 0,
+        tagUnsynced ? kTagUnsync : uint8_t{} };
     AppendCoverNumber(prefix, static_cast<uint32_t>(oldTag.size()) + 10 + payloadSize, 7);
     prefix.insert(prefix.end(), { 'A', 'P', 'I', 'C' });
     AppendCoverNumber(prefix, payloadSize, version == 4 ? 7 : 8);
-    prefix.insert(prefix.end(), { 0, 0, 0 }); // Frame flags and text encoding.
-    prefix.insert(prefix.end(), std::begin(mime), std::end(mime));
-    prefix.insert(prefix.end(), { 3, 0 }); // Front cover, empty description.
+    prefix.insert(prefix.end(), { 0, picture.size() != rawSize ? kFrameUnsync : uint8_t{} });
     return WriteCoverBytes(output, prefix.data(), static_cast<DWORD>(prefix.size())) &&
-        WriteCoverBytes(output, image.jpeg.data(), static_cast<DWORD>(image.jpeg.size())) &&
+        WriteCoverBytes(output, picture.data(), payloadSize) &&
         WriteCoverBytes(output, oldTag.data(), static_cast<DWORD>(oldTag.size())) &&
         CopyCoverBytes(input, output, size, wanted) ? LocalCoverStatus::Saved : LocalCoverStatus::Failed;
 }
 
-LocalCoverStatus AddFlacPicture(HANDLE input, HANDLE output, uint64_t size, const LocalArtworkImage& image,
+LocalCoverStatus WriteFlacPicture(HANDLE input, HANDLE output, uint64_t size, const LocalArtworkImage& image,
     const std::function<bool()>& wanted)
 {
     uint8_t streamInfo[42]{};
@@ -331,7 +440,7 @@ LocalCoverStatus AddFlacPicture(HANDLE input, HANDLE output, uint64_t size, cons
     constexpr char mime[] = "image/jpeg";
     const auto length = static_cast<uint32_t>(32 + sizeof(mime) - 1 + image.jpeg.size());
     std::vector<uint8_t> picture;
-    AppendCoverNumber(picture, (last ? 0x86000000u : 0x06000000u) | length);
+    AppendCoverNumber(picture, 0x06000000u | length);
     AppendCoverNumber(picture, 3);
     AppendCoverNumber(picture, sizeof(mime) - 1);
     picture.insert(picture.end(), std::begin(mime), std::end(mime) - 1);
@@ -345,24 +454,48 @@ LocalCoverStatus AddFlacPicture(HANDLE input, HANDLE output, uint64_t size, cons
         !WriteCoverBytes(output, image.jpeg.data(), static_cast<DWORD>(image.jpeg.size())))
         return LocalCoverStatus::Failed;
 
+    // The last input block might be an old cover that we skip.
+    LARGE_INTEGER lastWrittenBlock{};
+    lastWrittenBlock.QuadPart = sizeof(streamInfo);
+    uint8_t lastWrittenType = 6;
     while (!last) {
         uint8_t block[4]{};
         if (size < sizeof(block) || !wanted() || !ReadCoverBytes(input, block, sizeof(block)))
             return LocalCoverStatus::Failed;
-        const auto type = block[0] & 0x7f;
-        if (type == 6) return LocalCoverStatus::AlreadyPresent;
+        const auto type = static_cast<uint8_t>(block[0] & 0x7f);
         if (type == 0 || type == 127) return LocalCoverStatus::Unsupported;
         last = (block[0] & 0x80) != 0;
-        block[0] = 0;
-        const auto blockLength = CoverNumber(block, 8);
-        block[0] = static_cast<uint8_t>(type | (last ? 0x80 : 0));
+        block[0] = type;
+        const auto blockLength = CoverNumber(block, 8) & 0x00ffffffu;
         size -= sizeof(block);
-        if (blockLength > size || !WriteCoverBytes(output, block, sizeof(block)) ||
-            !CopyCoverBytes(input, output, blockLength, wanted)) return LocalCoverStatus::Failed;
+        if (blockLength > size) return LocalCoverStatus::Failed;
+        uint8_t pictureType[4]{};
+        const DWORD prefixSize = type == 6 ? sizeof(pictureType) : 0;
+        if (blockLength < prefixSize || !ReadCoverBytes(input, pictureType, prefixSize))
+            return LocalCoverStatus::Failed;
+        const auto remaining = blockLength - prefixSize;
+        if (type == 6 && CoverNumber(pictureType, 8) == 3) {
+            LARGE_INTEGER skip{};
+            skip.QuadPart = remaining;
+            if (!SetFilePointerEx(input, skip, nullptr, FILE_CURRENT)) return LocalCoverStatus::Failed;
+        }
+        else {
+            if (!SetFilePointerEx(output, {}, &lastWrittenBlock, FILE_CURRENT) ||
+                !WriteCoverBytes(output, block, sizeof(block)) ||
+                !WriteCoverBytes(output, pictureType, prefixSize) ||
+                !CopyCoverBytes(input, output, remaining, wanted)) return LocalCoverStatus::Failed;
+            lastWrittenType = type;
+        }
         size -= blockLength;
     }
-    return size && CopyCoverBytes(input, output, size, wanted) ? LocalCoverStatus::Saved : LocalCoverStatus::Failed;
+    lastWrittenType |= 0x80;
+    return size && SetFilePointerEx(output, lastWrittenBlock, nullptr, FILE_BEGIN) &&
+        WriteCoverBytes(output, &lastWrittenType, 1) && SetFilePointerEx(output, {}, nullptr, FILE_END) &&
+        CopyCoverBytes(input, output, size, wanted) ? LocalCoverStatus::Saved : LocalCoverStatus::Failed;
 }
+
+void RebindLocalLoudnessAfterCoverSave(const std::wstring& path, const BY_HANDLE_FILE_INFORMATION& original,
+    const BY_HANDLE_FILE_INFORMATION& saved);
 
 LocalCoverResult SaveLocalTrackCover(const LocalCoverPreview& preview, const std::function<bool()>& wanted)
 {
@@ -390,8 +523,8 @@ LocalCoverResult SaveLocalTrackCover(const LocalCoverPreview& preview, const std
 
     const uint64_t size = (static_cast<uint64_t>(current.nFileSizeHigh) << 32) | current.nFileSizeLow;
     const bool mp3 = _wcsicmp(path.extension().c_str(), L".mp3") == 0;
-    auto status = mp3 ? AddMp3Picture(input.get(), output.get(), size, preview.image, wanted) :
-        AddFlacPicture(input.get(), output.get(), size, preview.image, wanted);
+    auto status = mp3 ? WriteMp3Picture(input.get(), output.get(), size, preview.image, wanted) :
+        WriteFlacPicture(input.get(), output.get(), size, preview.image, wanted);
     if (status == LocalCoverStatus::Saved && !FlushFileBuffers(output.get())) status = LocalCoverStatus::Failed;
     output.reset();
 
@@ -401,16 +534,27 @@ LocalCoverResult SaveLocalTrackCover(const LocalCoverPreview& preview, const std
             check.Info(temp.wstring()).artwork != preview.image.jpeg)
             status = LocalCoverStatus::Failed;
     }
+    BY_HANDLE_FILE_INFORMATION staged{};
+    bool stagedKnown = false;
     if (status == LocalCoverStatus::Saved) {
         const auto byPath = OpenCoverFile(path, FILE_READ_ATTRIBUTES, share, OPEN_EXISTING);
         if (!byPath || !GetFileInformationByHandle(byPath.get(), &current) || !SameCoverSource(preview.source, current))
             status = LocalCoverStatus::Changed;
+        const auto prepared = OpenCoverFile(temp, FILE_READ_ATTRIBUTES, share, OPEN_EXISTING);
+        stagedKnown = prepared && GetFileInformationByHandle(prepared.get(), &staged);
     }
     LocalCoverResult result{ status };
     if (status == LocalCoverStatus::Saved) {
         if (!wanted()) result.status = LocalCoverStatus::Failed;
         else if (ReplaceFileW(path.c_str(), temp.c_str(), backup.c_str(), 0, nullptr, nullptr)) {
             input.reset();
+            if (stagedKnown) {
+                const auto saved = OpenCoverFile(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING);
+                BY_HANDLE_FILE_INFORMATION replaced{};
+                if (saved && GetFileInformationByHandle(saved.get(), &replaced) && SameCoverSource(staged, replaced)) {
+                    RebindLocalLoudnessAfterCoverSave(preview.path, current, replaced);
+                }
+            }
             if (!DeleteFileW(backup.c_str())) result.recoveryPath = backup.wstring();
             result.thumbnail = MakeThumbnail(preview.image.jpeg);
             return result;
@@ -430,7 +574,8 @@ LocalCoverResult SaveLocalTrackCover(const LocalCoverPreview& preview, const std
     return result;
 }
 
-LocalCoverResult FindLocalCover(const std::wstring& path, const std::function<bool()>& wanted)
+LocalCoverResult FindLocalCover(const std::wstring& path, const std::function<bool()>& wanted,
+    const std::function<void(const LocalCoverFileInfo&)>& tagsReady)
 {
     if (!SupportsLocalCoverEditing(path)) return { LocalCoverStatus::Unsupported };
     auto preview = std::make_shared<LocalCoverPreview>();
@@ -448,10 +593,6 @@ LocalCoverResult FindLocalCover(const std::wstring& path, const std::function<bo
         if (!input.Open(path, interrupt, false)) return {};
         const char* format = _wcsicmp(fs::path(path).extension().c_str(), L".mp3") == 0 ? "mp3" : "flac";
         if (std::strcmp(input.format->iformat->name, format) != 0) return { LocalCoverStatus::Unsupported };
-        for (unsigned i = 0; i < input.format->nb_streams; ++i) {
-            if (input.format->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC)
-                return { LocalCoverStatus::AlreadyPresent };
-        }
         const auto tag = [&](const char* name) -> std::wstring {
             auto value = input.Tag(name);
             const auto first = value.find_first_not_of(L" \t\r\n");
@@ -461,14 +602,25 @@ LocalCoverResult FindLocalCover(const std::wstring& path, const std::function<bo
         preview->artist = tag("artist");
         preview->title = tag("title");
         preview->album = tag("album");
-        if (preview->artist.empty() || preview->title.empty()) return { LocalCoverStatus::MissingTags };
         BY_HANDLE_FILE_INFORMATION after{};
         if (!GetFileInformationByHandle(snapshot.get(), &after) || !SameCoverSource(preview->source, after))
             return { LocalCoverStatus::Changed };
     }
     if (!wanted()) return {};
+    tagsReady(*preview);
+    if (preview->artist.empty() || preview->title.empty()) return { LocalCoverStatus::MissingTags };
     auto candidates = FindLocalArtworkCandidates(preview->artist, preview->title, preview->album, wanted);
     preview->image = LoadNextLocalArtwork(candidates, wanted);
+    if (preview->image.jpeg.empty() && wanted()) {
+        auto alternatives = FindLocalArtworkCandidates(preview->artist, preview->title, preview->album, wanted,
+            LocalArtworkSearch::OriginalVersion);
+        auto& urls = alternatives.urls;
+        urls.erase(std::remove_if(urls.begin(), urls.end(), [&](const auto& url) {
+            return std::find(candidates.urls.begin(), candidates.urls.end(), url) != candidates.urls.end();
+        }), urls.end());
+        preview->image = LoadNextLocalArtwork(alternatives, wanted);
+        candidates = std::move(alternatives);
+    }
     if (preview->image.jpeg.empty()) return { LocalCoverStatus::NoImage };
     LocalCoverResult result{ LocalCoverStatus::Preview, std::move(preview) };
     result.candidates = std::move(candidates);
@@ -484,6 +636,7 @@ struct LocalCoverJob {
 std::mutex coverJobMutex;
 std::condition_variable coverJobWake;
 std::optional<LocalCoverJob> pendingCoverJob;
+std::optional<LocalCoverFileInfo> readyCoverTags;
 std::optional<LocalCoverResult> readyCoverResult;
 std::thread coverJobThread;
 std::atomic<UINT_PTR> coverJobToken{ 0 };
@@ -506,7 +659,14 @@ void LocalCoverLoop()
         if (wanted() && SUCCEEDED(com)) {
             auto& request = job.request;
             if (request.operation == LocalCoverOperation::Find) {
-                result = FindLocalCover(request.path, wanted);
+                result = FindLocalCover(request.path, wanted, [&](const LocalCoverFileInfo& info) {
+                    {
+                        std::lock_guard lock(coverJobMutex);
+                        if (!wanted()) return;
+                        readyCoverTags = info;
+                    }
+                    PostMessageW(job.window, WM_APP_LOCAL_COVER_TAGS, job.token, 0);
+                });
             }
             else if (request.operation == LocalCoverOperation::Save && request.selection) {
                 result = SaveLocalTrackCover(*request.selection, wanted);
@@ -605,6 +765,8 @@ std::mutex playbackUpdatesMutex;
 std::vector<LocalPlaybackUpdate> playbackUpdates;
 std::atomic_bool localCancel{ false };
 std::thread localThread;
+// Written by the worker and consumed by the playback controller after join.
+LocalPlaybackStopPosition localStopPosition;
 // Only the audio worker and its controller after joining the worker access this.
 bool localSpectrumActive = false;
 std::atomic<unsigned> effects{ 0 };
@@ -672,17 +834,27 @@ struct AudioOutput {
         return true;
     }
 
-    bool Write(const float* audio, int frames, int64_t& submitted, int& elapsed)
+    int64_t StopPositionMs(int64_t submitted, int64_t elapsed)
+    {
+        if (!started) return 0;
+        if (FAILED(client->Stop())) return elapsed;
+        started = false;
+        UINT32 padding = 0;
+        if (FAILED(client->GetCurrentPadding(&padding)) || padding > capacity) return elapsed;
+        return av_rescale_rnd((std::max)(int64_t{}, submitted - padding), 1000, Rate, AV_ROUND_DOWN);
+    }
+
+    bool Write(const float* audio, int frames, int64_t& submitted, int64_t& elapsed)
     {
         while (frames > 0 && !localCancel.load()) {
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding)) || padding > capacity) return false;
+            elapsed = av_rescale_rnd((std::max)(int64_t{}, submitted - padding), 1000, Rate, AV_ROUND_DOWN);
             const UINT32 count = (std::min)(capacity - padding, static_cast<UINT32>(frames));
             if (!count) {
                 Sleep(3);
                 continue;
             }
-            elapsed = static_cast<int>((std::max)(int64_t{}, submitted - padding) / Rate);
             BYTE* data = nullptr;
             if (FAILED(render->GetBuffer(count, &data))) return false;
             memcpy(data, audio, count * Channels * sizeof(float));
@@ -699,11 +871,13 @@ struct AudioOutput {
         return !localCancel.load();
     }
 
-    bool Drain()
+    template<class Report>
+    bool Drain(int64_t submitted, Report report)
     {
         while (!localCancel.load()) {
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding))) return false;
+            report(av_rescale_rnd((std::max)(int64_t{}, submitted - padding), 1000, Rate, AV_ROUND_DOWN));
             if (!padding) return true;
             Sleep(3);
         }
@@ -713,6 +887,8 @@ struct AudioOutput {
 
 struct LocalAudio {
     const unsigned long generation;
+    const std::optional<float> preGainScale;
+    const bool preGainEnabled;
     AudioOutput output;
     SwrContext* swr = nullptr;
     AVChannelLayout inputLayout{};
@@ -756,9 +932,14 @@ struct LocalAudio {
         auto* data = samples.data();
         if (localCancel.load()) return false;
         loadedEffects = effects.load();
-        if (loadedEffects & 1) AnalyzeLufsGainNormalizer(data, count, channels, rate);
+        if (preGainScale) {
+            const float scale = *preGainScale;
+            for (int i = 0; i < count * channels; ++i) data[i] *= scale;
+        }
+        const bool useLufs = (loadedEffects & 1) != 0 && (!preGainEnabled || kAllowLocalLufsWithPreGain);
+        if (useLufs) AnalyzeLufsGainNormalizer(data, count, channels, rate);
         RemoveDCOffset(data, count, channels, rate);
-        if (loadedEffects & 1) ApplyLufsGainNormalizer(data, count, channels, rate, generation);
+        if (useLufs) ApplyLufsGainNormalizer(data, count, channels, rate, generation);
         if (loadedEffects & 2) ProcessSpeechIntelligibilityCompressor(data, count, channels, rate);
 
         const auto command = [&](const char* target, const char* name, float value) {
@@ -814,12 +995,12 @@ struct LocalAudio {
         return true;
     }
 
-    bool Process(int count, int& elapsed)
+    bool Process(int count, int64_t& elapsed)
     {
         return ApplyEffects(count) && output.Write(samples.data(), count, submitted, elapsed);
     }
 
-    bool Flush(int& elapsed)
+    bool Flush(int64_t& elapsed)
     {
         if (!swr) return true;
         while (!localCancel.load()) {
@@ -836,7 +1017,7 @@ struct LocalAudio {
         return false;
     }
 
-    bool Convert(const AVFrame& frame, int& elapsed)
+    bool Convert(const AVFrame& frame, int64_t& elapsed, int skipSamples)
     {
         if (frame.sample_rate <= 0 || frame.nb_samples <= 0 ||
             frame.ch_layout.nb_channels <= 0 || frame.ch_layout.nb_channels > 64) return false;
@@ -862,12 +1043,20 @@ struct LocalAudio {
                 swr_init(swr) < 0) return false;
         }
         av_channel_layout_uninit(&layout);
-        const int capacity = swr_get_out_samples(swr, frame.nb_samples);
+        const int remaining = frame.nb_samples - skipSamples;
+        const int capacity = swr_get_out_samples(swr, remaining);
         if (capacity <= 0 || capacity > output.Rate * 4) return false;
         samples.resize(static_cast<size_t>(capacity) * output.Channels);
         uint8_t* destination[] = { reinterpret_cast<uint8_t*>(samples.data()) };
-        const int count = swr_convert(swr, destination, capacity,
-            const_cast<const uint8_t**>(frame.extended_data), frame.nb_samples);
+        const auto format = static_cast<AVSampleFormat>(frame.format);
+        const bool planar = av_sample_fmt_is_planar(format) != 0;
+        const int channels = frame.ch_layout.nb_channels;
+        const int stride = av_get_bytes_per_sample(format) * (planar ? 1 : channels);
+        std::array<const uint8_t*, 64> input{};
+        for (int plane = 0; plane < (planar ? channels : 1); ++plane) {
+            input[plane] = frame.extended_data[plane] + static_cast<size_t>(skipSamples) * stride;
+        }
+        const int count = swr_convert(swr, destination, capacity, input.data(), remaining);
         if (count < 0) return false;
         if (!Process(count, elapsed)) {
             outputFailed = true;
@@ -877,18 +1066,28 @@ struct LocalAudio {
     }
 };
 
-template<class Consume>
-bool DecodeLocalAudio(InputFile& file, Consume consume)
+template<class Canceled, class Consume>
+bool DecodeLocalAudio(InputFile& file, Canceled canceled, Consume consume, bool skipInvalidPackets = true)
 {
     const auto freePacket = [](AVPacket* packet) { av_packet_free(&packet); };
     const auto freeFrame = [](AVFrame* frame) { av_frame_free(&frame); };
     std::unique_ptr<AVPacket, decltype(freePacket)> packet(av_packet_alloc(), freePacket);
     std::unique_ptr<AVFrame, decltype(freeFrame)> frame(av_frame_alloc(), freeFrame);
     if (!packet || !frame) return false;
+    bool rejectedMp3Tail = false;
 
     const auto decode = [&](AVPacket* input) {
-        if (avcodec_send_packet(file.decoder, input) < 0) return false;
-        while (!localCancel.load()) {
+        const int sent = avcodec_send_packet(file.decoder, input);
+        if (input && sent == AVERROR_INVALIDDATA) {
+            if (skipInvalidPackets) return true;
+            if (file.decoder->codec_id == AV_CODEC_ID_MP3) {
+                // In the loudness scan, accept this only if no other audio packet follows.
+                rejectedMp3Tail = true;
+                return true;
+            }
+        }
+        if (sent < 0) return false;
+        while (!canceled()) {
             const int result = avcodec_receive_frame(file.decoder, frame.get());
             if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return true;
             if (result < 0 || !consume(*frame)) return false;
@@ -897,39 +1096,488 @@ bool DecodeLocalAudio(InputFile& file, Consume consume)
         return false;
     };
 
-    while (!localCancel.load()) {
+    while (!canceled()) {
         const int read = av_read_frame(file.format, packet.get());
         if (read == AVERROR_EOF) return decode(nullptr);
         if (read < 0) break;
-        const bool ok = packet->stream_index != file.stream || decode(packet.get());
+        const bool ok = packet->stream_index != file.stream || (!rejectedMp3Tail && decode(packet.get()));
         av_packet_unref(packet.get());
         if (!ok) break;
     }
     return false;
 }
 
-LocalPlaybackUpdate::Kind PlayFile(HWND window, const std::wstring& path, unsigned long generation)
+struct LocalFileStamp {
+    uint64_t size, modified, created;
+
+    bool operator==(const LocalFileStamp& other) const {
+        return size == other.size && modified == other.modified && created == other.created;
+    }
+};
+
+LocalFileStamp MakeLocalFileStamp(DWORD sizeHigh, DWORD sizeLow, FILETIME modified, FILETIME created)
+{
+    const auto join = [](DWORD high, DWORD low) { return (static_cast<uint64_t>(high) << 32) | low; };
+    return { join(sizeHigh, sizeLow), join(modified.dwHighDateTime, modified.dwLowDateTime),
+        join(created.dwHighDateTime, created.dwLowDateTime) };
+}
+
+std::optional<LocalFileStamp> ReadLocalFileStamp(const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return std::nullopt;
+    return MakeLocalFileStamp(info.nFileSizeHigh, info.nFileSizeLow, info.ftLastWriteTime, info.ftCreationTime);
+}
+
+struct LoudnessJobs {
+    std::vector<std::wstring> files;
+    size_t index = 0;
+    bool Pending() const { return index < files.size(); }
+};
+
+struct LocalPreGainResult {
+    LocalFileStamp stamp;
+    double gainDb;
+};
+
+// One entry per file in the open folder; no records survive a folder change.
+std::unordered_map<std::wstring, std::optional<LocalPreGainResult>> loudnessFileGains;
+std::mutex loudnessMutex;
+std::condition_variable loudnessWake;
+std::atomic<uint64_t> loudnessRevision{ 0 };
+LoudnessJobs loudnessFolder, loudnessPriority;
+std::thread loudnessThread;
+bool loudnessClosing = false;
+
+std::optional<double> FindLocalPreGain(const std::wstring& path, const LocalFileStamp& stamp)
+{
+    std::lock_guard lock(loudnessMutex);
+    const auto found = loudnessFileGains.find(path);
+    if (found == loudnessFileGains.end() || !found->second || !(found->second->stamp == stamp)) {
+        return std::nullopt;
+    }
+    return found->second->gainDb;
+}
+
+void RebindLocalLoudnessAfterCoverSave(const std::wstring& path, const BY_HANDLE_FILE_INFORMATION& original,
+    const BY_HANDLE_FILE_INFORMATION& saved)
+{
+    const auto before = MakeLocalFileStamp(original.nFileSizeHigh, original.nFileSizeLow,
+        original.ftLastWriteTime, original.ftCreationTime);
+    const auto after = MakeLocalFileStamp(saved.nFileSizeHigh, saved.nFileSizeLow,
+        saved.ftLastWriteTime, saved.ftCreationTime);
+    if (before == after) return;
+    std::lock_guard lock(loudnessMutex);
+    const auto found = loudnessFileGains.find(path);
+    if (found == loudnessFileGains.end() || !found->second || !(found->second->stamp == before)) return;
+    found->second->stamp = after;
+    // An in-flight scan of the old version must not overwrite the rebound entry.
+    ++loudnessRevision;
+}
+
+std::optional<double> MeasureLocalPreGain(const std::wstring& path, uint64_t revision)
+{
+    const auto canceled = [&] { return loudnessRevision.load() != revision; };
+    AVIOInterruptCB interrupt{ [](void* opaque) -> int {
+        return loudnessRevision.load() != *static_cast<const uint64_t*>(opaque);
+    }, &revision };
+    InputFile input;
+    if (!input.Open(path, interrupt, true) || canceled()) return std::nullopt;
+
+    const auto freeGraph = [](AVFilterGraph* graph) { avfilter_graph_free(&graph); };
+    const auto freeFrame = [](AVFrame* frame) { av_frame_free(&frame); };
+    std::unique_ptr<AVFilterGraph, decltype(freeGraph)> graph(avfilter_graph_alloc(), freeGraph);
+    std::unique_ptr<AVFrame, decltype(freeFrame)> output(av_frame_alloc(), freeFrame);
+    if (!graph || !output) return std::nullopt;
+    graph->nb_threads = 1;
+    AVFilterContext *source = nullptr, *format = nullptr, *meter = nullptr, *sink = nullptr;
+    int inputRate = 0, inputFormat = AV_SAMPLE_FMT_NONE;
+    int64_t samples = 0;
+
+    const auto openGraph = [&](const AVFrame& frame) {
+        const auto* abuffer = avfilter_get_by_name("abuffer");
+        if (!abuffer) return false;
+        source = avfilter_graph_alloc_filter(graph.get(), abuffer, "input");
+        auto* params = av_buffersrc_parameters_alloc();
+        if (!source || !params) {
+            av_free(params);
+            return false;
+        }
+        params->time_base = { 1, frame.sample_rate };
+        params->sample_rate = frame.sample_rate;
+        params->format = frame.format;
+        const bool configured = av_channel_layout_copy(&params->ch_layout, &frame.ch_layout) >= 0 &&
+            av_buffersrc_parameters_set(source, params) >= 0;
+        av_channel_layout_uninit(&params->ch_layout);
+        av_free(params);
+        if (!configured || avfilter_init_str(source, nullptr) < 0) return false;
+
+        char formatOptions[96]{};
+        snprintf(formatOptions, sizeof(formatOptions), "sample_fmts=dbl:sample_rates=%d:channel_layouts=stereo",
+            AudioOutput::Rate);
+        const auto make = [&](AVFilterContext** ctx, const char* type, const char* name, const char* args) {
+            const auto* filter = avfilter_get_by_name(type);
+            return filter && avfilter_graph_create_filter(ctx, filter, name, args, nullptr, graph.get()) >= 0;
+        };
+        if (!make(&format, "aformat", "format", formatOptions) ||
+            !make(&meter, "ebur128", "meter", "framelog=quiet") ||
+            !make(&sink, "abuffersink", "output", nullptr) ||
+            avfilter_link(source, 0, format, 0) < 0 || avfilter_link(format, 0, meter, 0) < 0 ||
+            avfilter_link(meter, 0, sink, 0) < 0 || avfilter_graph_config(graph.get(), nullptr) < 0) return false;
+        inputRate = frame.sample_rate;
+        inputFormat = frame.format;
+        return true;
+    };
+
+    const auto drain = [&] {
+        while (!canceled()) {
+            const int result = av_buffersink_get_frame(sink, output.get());
+            if (result < 0) return result;
+            av_frame_unref(output.get());
+        }
+        return AVERROR_EXIT;
+    };
+    const bool decoded = DecodeLocalAudio(input, canceled, [&](AVFrame& frame) {
+        if (frame.sample_rate <= 0 || frame.nb_samples <= 0 ||
+            frame.ch_layout.nb_channels <= 0 || frame.ch_layout.nb_channels > 64) return false;
+        if (frame.ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+            av_channel_layout_default(&frame.ch_layout, frame.ch_layout.nb_channels);
+        }
+        if (!source && !openGraph(frame)) return false;
+        if (frame.sample_rate != inputRate || frame.format != inputFormat) return false;
+        frame.pts = samples;
+        samples += frame.nb_samples;
+        return av_buffersrc_add_frame_flags(source, &frame, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0 &&
+            drain() == AVERROR(EAGAIN);
+    }, false);
+    if (!decoded || !source || canceled() || samples * 5 < static_cast<int64_t>(inputRate) * 2 ||
+        av_buffersrc_add_frame(source, nullptr) < 0 || drain() != AVERROR_EOF) return std::nullopt;
+
+    double integrated = 0.0;
+    if (av_opt_get_double(meter, "integrated", AV_OPT_SEARCH_CHILDREN, &integrated) < 0 ||
+        !std::isfinite(integrated) || integrated <= -70.0 || integrated > 24.0) return std::nullopt;
+
+    const double gain = std::clamp(kLoudnessTargetLufs - integrated,
+        static_cast<double>(kLoudnessMinGainDb), static_cast<double>(kLoudnessMaxGainDb));
+    return std::round(gain * 10.0) / 10.0;
+}
+
+void LocalLoudnessLoop()
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        std::wstring path;
+        uint64_t revision = 0;
+        LoudnessJobs* jobs = nullptr;
+        {
+            std::unique_lock lock(loudnessMutex);
+            loudnessWake.wait(lock, [] {
+                return loudnessClosing || loudnessPriority.Pending() || loudnessFolder.Pending();
+            });
+            if (loudnessClosing) break;
+            jobs = loudnessPriority.Pending() ? &loudnessPriority : &loudnessFolder;
+            path = jobs->files[jobs->index];
+            if (loudnessFileGains.find(path) == loudnessFileGains.end()) {
+                ++jobs->index;
+                continue;
+            }
+            revision = loudnessRevision.load();
+        }
+        const auto stamp = ReadLocalFileStamp(path);
+        std::optional<double> measured;
+        if (stamp && !FindLocalPreGain(path, *stamp) && loudnessRevision.load() == revision) {
+            measured = MeasureLocalPreGain(path, revision);
+            if (measured && !(ReadLocalFileStamp(path) == stamp)) measured.reset();
+        }
+        std::lock_guard lock(loudnessMutex);
+        if (loudnessRevision.load() != revision) continue;
+        ++jobs->index;
+        const auto item = loudnessFileGains.find(path);
+        if (item != loudnessFileGains.end()) {
+            if (measured) item->second = LocalPreGainResult{ *stamp, *measured };
+            else if (!stamp || (item->second && !(item->second->stamp == *stamp))) item->second.reset();
+        }
+    }
+}
+
+void UpdateLocalLoudnessJobs(LoudnessJobs& jobs, std::vector<std::wstring> files)
+{
+    std::lock_guard lock(loudnessMutex);
+    if (loudnessClosing) return;
+    if (&jobs == &loudnessFolder) {
+        decltype(loudnessFileGains) next;
+        next.reserve(files.size());
+        for (const auto& path : files) {
+            const auto previous = loudnessFileGains.find(path);
+            next.try_emplace(path, previous == loudnessFileGains.end() ? std::nullopt : previous->second);
+        }
+        loudnessFileGains.swap(next);
+        loudnessPriority = {};
+    }
+    else {
+        files.erase(std::remove_if(files.begin(), files.end(), [&](const auto& path) {
+            return loudnessFileGains.find(path) == loudnessFileGains.end();
+        }), files.end());
+        if (jobs.Pending() && jobs.files == files) return;
+    }
+    if (files.empty() && jobs.files.empty()) return;
+    ++loudnessRevision;
+    jobs = { std::move(files) };
+    if (!loudnessThread.joinable() && jobs.Pending()) {
+        try {
+            loudnessThread = std::thread(LocalLoudnessLoop);
+        }
+        catch (const std::system_error&) {
+            jobs = {};
+            return;
+        }
+    }
+    loudnessWake.notify_one();
+}
+
+struct WaveformRequest {
+    HWND window;
+    uint64_t token;
+    std::wstring path;
+};
+
+std::mutex waveformMutex;
+std::condition_variable waveformWake;
+std::atomic<uint64_t> waveformToken{ 0 };
+std::optional<WaveformRequest> waveformRequest;
+std::optional<LocalWaveform> waveformResult;
+std::thread waveformThread;
+bool waveformClosing = false;
+
+template<class T>
+float SamplePeak(const uint8_t* samples, size_t count, double center, double scale)
+{
+    const auto* data = reinterpret_cast<const T*>(samples);
+    double peak = 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        const double magnitude = std::abs(static_cast<double>(data[i]) - center);
+        if (magnitude > peak) peak = magnitude;
+    }
+    return static_cast<float>((std::min)(1.0, peak * scale));
+}
+
+float FramePeak(const AVFrame& frame, int offset, int count)
+{
+    const auto format = static_cast<AVSampleFormat>(frame.format);
+    const bool planar = av_sample_fmt_is_planar(format) != 0;
+    const int stride = planar ? 1 : frame.ch_layout.nb_channels;
+    const auto packed = av_get_packed_sample_fmt(format);
+    const int sampleBytes = av_get_bytes_per_sample(packed);
+    float peak = 0.0f;
+    for (int plane = 0; plane < (planar ? frame.ch_layout.nb_channels : 1); ++plane) {
+        const auto* data = frame.extended_data[plane] + static_cast<size_t>(offset) * stride * sampleBytes;
+        const auto n = static_cast<size_t>(count) * stride;
+        float value = 0.0f;
+        switch (packed) {
+        case AV_SAMPLE_FMT_U8: value = SamplePeak<uint8_t>(data, n, 128.0, 1.0 / 128.0); break;
+        case AV_SAMPLE_FMT_S16: value = SamplePeak<int16_t>(data, n, 0.0, 1.0 / 32768.0); break;
+        case AV_SAMPLE_FMT_S32: value = SamplePeak<int32_t>(data, n, 0.0, 1.0 / 2147483648.0); break;
+        case AV_SAMPLE_FMT_S64: value = SamplePeak<int64_t>(data, n, 0.0, 1.0 / 9223372036854775808.0); break;
+        case AV_SAMPLE_FMT_FLT: value = SamplePeak<float>(data, n, 0.0, 1.0); break;
+        case AV_SAMPLE_FMT_DBL: value = SamplePeak<double>(data, n, 0.0, 1.0); break;
+        default: break;
+        }
+        peak = (std::max)(peak, value);
+    }
+    return peak;
+}
+
+LocalWaveform BuildWaveform(WaveformRequest& request)
+{
+    InputFile input;
+    const auto canceled = [&] { return waveformToken.load() != request.token; };
+    AVIOInterruptCB interrupt{ [](void* opaque) -> int {
+        return waveformToken.load() != static_cast<const WaveformRequest*>(opaque)->token;
+    }, &request };
+    if (!input.Open(request.path, interrupt, true) || canceled()) return {};
+
+    constexpr size_t maxBins = 2048;
+    std::vector<uint8_t> peaks;
+    peaks.reserve(maxBins);
+    int64_t binUs = (std::max)(int64_t{ 1000 }, av_rescale(input.DurationMs(), 1000, 1024));
+    int64_t elapsedUs = 0;
+    const bool decoded = DecodeLocalAudio(input, canceled, [&](const AVFrame& frame) {
+        const int rate = frame.sample_rate;
+        if (rate <= 0 || frame.nb_samples <= 0 || frame.ch_layout.nb_channels <= 0 ||
+            av_get_bytes_per_sample(static_cast<AVSampleFormat>(frame.format)) == 0) return false;
+        const int64_t frameStart = elapsedUs;
+        for (int offset = 0; offset < frame.nb_samples && !canceled();) {
+            const auto time = frameStart + av_rescale_rnd(offset, AV_TIME_BASE, rate, AV_ROUND_DOWN);
+            // Merge adjacent buckets if the file outlasts its reported duration.
+            while (time / binUs >= static_cast<int64_t>(maxBins)) {
+                for (size_t i = 0; i < peaks.size() / 2; ++i) {
+                    peaks[i] = (std::max)(peaks[2 * i], peaks[2 * i + 1]);
+                }
+                if (peaks.size() % 2) peaks[peaks.size() / 2] = peaks.back();
+                peaks.resize((peaks.size() + 1) / 2);
+                binUs *= 2;
+            }
+            const auto bin = static_cast<size_t>(time / binUs);
+            const auto end = av_rescale_rnd((bin + 1) * binUs - frameStart, rate, AV_TIME_BASE, AV_ROUND_UP);
+            const int count = static_cast<int>(std::clamp(end - offset, int64_t{ 1 },
+                static_cast<int64_t>(frame.nb_samples - offset)));
+            if (bin >= peaks.size()) peaks.resize(bin + 1);
+            const auto value = static_cast<uint8_t>(std::lround(255.0f * FramePeak(frame, offset, count)));
+            peaks[bin] = (std::max)(peaks[bin], value);
+            offset += count;
+        }
+        elapsedUs = av_add_stable({ 1, AV_TIME_BASE }, frameStart, { 1, rate }, frame.nb_samples);
+        return !canceled();
+    });
+    if (!decoded || peaks.empty()) return {};
+
+    // Fit quiet tracks to the seek display without letting one transient set the scale.
+    constexpr int kDisplayTarget = 192;
+    constexpr int kMinReferencePeak = 32;
+    std::array<size_t, 256> histogram{};
+    for (const auto peak : peaks) ++histogram[peak];
+    const size_t audible = peaks.size() - histogram[0];
+    if (audible > 0) {
+        size_t rank = audible - audible / 20;
+        int reference = 1;
+        for (; reference < 255 && rank > histogram[reference]; ++reference) rank -= histogram[reference];
+        reference = (std::max)(reference, kMinReferencePeak);
+        if (reference < kDisplayTarget) {
+            for (auto& peak : peaks) {
+                peak = static_cast<uint8_t>((std::min)(255, (peak * kDisplayTarget + reference / 2) / reference));
+            }
+        }
+    }
+    return { (std::max)(int64_t{ 1 }, av_rescale(elapsedUs, 1, 1000)), std::move(peaks) };
+}
+
+void WaveformLoop()
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    struct Cached {
+        std::wstring path;
+        WIN32_FILE_ATTRIBUTE_DATA stamp;
+        LocalWaveform waveform;
+    };
+    std::deque<Cached> cache;
+    const auto sameFile = [](const WIN32_FILE_ATTRIBUTE_DATA& a, const WIN32_FILE_ATTRIBUTE_DATA& b) {
+        return a.nFileSizeHigh == b.nFileSizeHigh && a.nFileSizeLow == b.nFileSizeLow &&
+            CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0;
+    };
+    for (;;) {
+        WaveformRequest request{};
+        {
+            std::unique_lock lock(waveformMutex);
+            waveformWake.wait(lock, [] { return waveformClosing || waveformRequest.has_value(); });
+            if (waveformClosing) return;
+            request = std::move(*waveformRequest);
+            waveformRequest.reset();
+        }
+        LocalWaveform waveform;
+        WIN32_FILE_ATTRIBUTE_DATA stamp{};
+        if (GetFileAttributesExW(request.path.c_str(), GetFileExInfoStandard, &stamp)) {
+            const auto hit = std::find_if(cache.begin(), cache.end(), [&](const Cached& entry) {
+                return SameLocalPath(entry.path, request.path) && sameFile(entry.stamp, stamp);
+            });
+            if (hit != cache.end()) {
+                waveform = hit->waveform;
+                Cached recent = std::move(*hit);
+                cache.erase(hit);
+                cache.push_front(std::move(recent));
+            }
+            else {
+                waveform = BuildWaveform(request);
+                WIN32_FILE_ATTRIBUTE_DATA current{};
+                if (!GetFileAttributesExW(request.path.c_str(), GetFileExInfoStandard, &current) ||
+                    !sameFile(stamp, current)) waveform = {};
+                if (!waveform.peaks.empty() && waveformToken.load() == request.token) {
+                    if (cache.size() >= 24) cache.pop_back();
+                    cache.push_front({ request.path, stamp, waveform });
+                }
+            }
+        }
+        {
+            std::lock_guard lock(waveformMutex);
+            if (waveformClosing || waveformToken.load() != request.token) continue;
+            waveformResult = std::move(waveform);
+        }
+        PostMessageW(request.window, WM_APP_LOCAL_WAVEFORM, 0, 0);
+    }
+}
+
+LocalPlaybackUpdate::Kind PlayFile(HWND window, const std::wstring& path, unsigned long generation,
+    int64_t startMs, bool retainTrackInfo, const std::shared_ptr<LocalTrackPreGain>& preGain)
 {
     using Kind = LocalPlaybackUpdate::Kind;
+    localStopPosition = { generation, startMs };
+    const auto canceled = [] { return localCancel.load(); };
+    const auto stamp = preGain && !preGain->resolved ? ReadLocalFileStamp(path) : std::nullopt;
     InputFile file;
     AVIOInterruptCB interrupt{ [](void*) -> int { return localCancel.load(); }, nullptr };
-    if (!file.Open(path, interrupt, true) || localCancel.load()) return Kind::FileError;
-    LocalAudio audio{ generation };
-    if (!audio.OpenFilters() || !audio.output.Open()) return Kind::OutputError;
-    PostLocalUpdate(window, { Kind::Ready, generation, file.Info(path) });
-
-    int elapsed = 0, lastReported = 0;
-    const bool decoded = DecodeLocalAudio(file, [&](const AVFrame& frame) {
-        if (!audio.Convert(frame, elapsed)) return false;
-        if (elapsed != lastReported) {
-            lastReported = elapsed;
-            PostLocalUpdate(window, { Kind::Position, generation, {}, elapsed });
+    if (!file.Open(path, interrupt, true) || canceled()) {
+        if (!canceled() && IsLocalTrackMissing(path)) return Kind::FileMissing;
+        return startMs > 0 ? Kind::SeekError : Kind::FileError;
+    }
+    if (startMs > 0 && !file.Seek(startMs)) return Kind::SeekError;
+    const AVRational ms{ 1, 1000 };
+    const auto base = file.format->streams[file.stream]->time_base;
+    const auto origin = file.StreamStart();
+    bool trim = startMs > 0;
+    if (preGain && !preGain->resolved) {
+        if (stamp && ReadLocalFileStamp(path) == stamp) {
+            preGain->gainDb = FindLocalPreGain(path, *stamp);
         }
+        preGain->resolved = true;
+    }
+    const auto gainDb = preGain ? preGain->gainDb : std::nullopt;
+    const auto scale = gainDb
+        ? std::optional<float>(static_cast<float>(std::pow(10.0, *gainDb / 20.0))) : std::nullopt;
+    LocalAudio audio{ generation, scale, preGain != nullptr };
+    if (!audio.OpenFilters() || !audio.output.Open()) return Kind::OutputError;
+    if (preGain) PostLocalUpdate(window, { Kind::PreGain, generation, {}, 0, gainDb });
+    if (!retainTrackInfo && !trim) PostLocalUpdate(window, { Kind::Ready, generation, file.Info(path) });
+
+    int64_t elapsed = 0, offsetMs = startMs, lastReported = -100;
+    const auto report = [&](int64_t played) {
+        if (played - lastReported >= 100) {
+            lastReported = played;
+            PostLocalUpdate(window, { Kind::Position, generation, {}, offsetMs + played });
+        }
+    };
+    const bool decoded = DecodeLocalAudio(file, canceled, [&](const AVFrame& frame) {
+        int skip = 0;
+        if (trim) {
+            const auto missing = file.SamplesBefore(frame, startMs);
+            if (missing < 0) return false;
+            const AVRational sample{ 1, frame.sample_rate };
+            if (missing >= frame.nb_samples) return true;
+            skip = static_cast<int>(missing);
+            const auto actualMs = av_rescale_q(frame.best_effort_timestamp - origin, base, ms) +
+                av_rescale_q(skip, sample, ms);
+            offsetMs = (std::max)(startMs, actualMs);
+            trim = false;
+            if (!retainTrackInfo) PostLocalUpdate(window, { Kind::Ready, generation, file.Info(path) });
+        }
+        if (!audio.Convert(frame, elapsed, skip)) return false;
+        if (audio.submitted) report(elapsed);
         return true;
     });
-    if (!decoded || !audio.Flush(elapsed)) return audio.outputFailed ? Kind::OutputError : Kind::FileError;
-    if (!audio.submitted) return Kind::FileError;
-    return audio.output.Drain() ? Kind::End : Kind::OutputError;
+    Kind result;
+    if (!decoded || !audio.Flush(elapsed) || !audio.submitted) {
+        result = audio.outputFailed ? Kind::OutputError :
+            (startMs > 0 && !audio.submitted ? Kind::SeekError : Kind::FileError);
+    }
+    else {
+        result = audio.output.Drain(audio.submitted, [&](int64_t played) {
+            elapsed = played;
+            report(played);
+        }) ? Kind::End : Kind::OutputError;
+    }
+    if (audio.output.started) {
+        localStopPosition.positionMs = offsetMs + audio.output.StopPositionMs(audio.submitted, elapsed);
+    }
+    return result;
 }
 
 } // namespace
@@ -957,6 +1605,22 @@ void RequestLocalTrackInfo(HWND window, unsigned revision, std::vector<std::wstr
     libraryWake.notify_one();
 }
 
+void RequestLocalLoudnessScan(std::vector<std::wstring> files)
+{
+    UpdateLocalLoudnessJobs(loudnessFolder, std::move(files));
+}
+
+void PrioritizeLocalLoudness(std::vector<std::wstring> files)
+{
+    UpdateLocalLoudnessJobs(loudnessPriority, std::move(files));
+}
+
+void RemoveLocalLoudnessTrack(const std::wstring& path)
+{
+    std::lock_guard lock(loudnessMutex);
+    loudnessFileGains.erase(path);
+}
+
 std::vector<LocalLibraryUpdate> TakeLocalLibraryUpdates()
 {
     std::lock_guard lock(libraryMutex);
@@ -965,16 +1629,48 @@ std::vector<LocalLibraryUpdate> TakeLocalLibraryUpdates()
     return result;
 }
 
+void RequestLocalWaveform(HWND window, const std::wstring& path)
+{
+    std::lock_guard lock(waveformMutex);
+    if (waveformClosing) return;
+    const auto token = ++waveformToken;
+    waveformRequest.reset();
+    waveformResult.reset();
+    if (path.empty()) return;
+    waveformRequest = WaveformRequest{ window, token, path };
+    if (!waveformThread.joinable()) waveformThread = std::thread(WaveformLoop);
+    waveformWake.notify_one();
+}
+
+bool TakeLocalWaveform(LocalWaveform& waveform)
+{
+    std::lock_guard lock(waveformMutex);
+    if (!waveformResult) return false;
+    waveform = std::move(*waveformResult);
+    waveformResult.reset();
+    return true;
+}
+
 UINT_PTR RequestLocalCover(HWND dialog, LocalCoverRequest request)
 {
     std::lock_guard lock(coverJobMutex);
     if (coverJobsClosing) return 0;
     const UINT_PTR token = ++coverJobToken;
+    readyCoverTags.reset();
     readyCoverResult.reset();
     pendingCoverJob = LocalCoverJob{ dialog, token, std::move(request) };
     if (!coverJobThread.joinable()) coverJobThread = std::thread(LocalCoverLoop);
     coverJobWake.notify_one();
     return token;
+}
+
+bool TakeLocalCoverTags(UINT_PTR token, LocalCoverFileInfo& info)
+{
+    std::lock_guard lock(coverJobMutex);
+    if (coverJobToken.load() != token || !readyCoverTags) return false;
+    info = std::move(*readyCoverTags);
+    readyCoverTags.reset();
+    return true;
 }
 
 bool TakeLocalCoverResult(UINT_PTR token, LocalCoverResult& result)
@@ -992,11 +1688,18 @@ void CancelLocalCover(UINT_PTR token)
     if (coverJobToken.load() != token) return;
     ++coverJobToken;
     pendingCoverJob.reset();
+    readyCoverTags.reset();
     readyCoverResult.reset();
 }
 
 void ShutdownLocalLibrary()
 {
+    {
+        std::lock_guard lock(loudnessMutex);
+        loudnessClosing = true;
+        ++loudnessRevision;
+    }
+    loudnessWake.notify_one();
     {
         std::lock_guard lock(libraryMutex);
         libraryClosing = true;
@@ -1009,11 +1712,22 @@ void ShutdownLocalLibrary()
         coverJobsClosing = true;
         ++coverJobToken;
         pendingCoverJob.reset();
+        readyCoverTags.reset();
         readyCoverResult.reset();
     }
     coverJobWake.notify_one();
+    {
+        std::lock_guard lock(waveformMutex);
+        waveformClosing = true;
+        ++waveformToken;
+        waveformRequest.reset();
+        waveformResult.reset();
+    }
+    waveformWake.notify_one();
     if (libraryThread.joinable()) libraryThread.join();
     if (coverJobThread.joinable()) coverJobThread.join();
+    if (waveformThread.joinable()) waveformThread.join();
+    if (loudnessThread.joinable()) loudnessThread.join();
 }
 
 void UpdateLocalPlaybackEffects()
@@ -1025,11 +1739,13 @@ void UpdateLocalPlaybackEffects()
         (static_cast<unsigned>(std::clamp(g_stereoWidthPercent, 0, 100)) << 8));
 }
 
-void StartLocalPlaybackWorker(HWND window, std::wstring path, unsigned long generation)
+void StartLocalPlaybackWorker(HWND window, std::wstring path, unsigned long generation,
+    int64_t startMs, bool retainTrackInfo, std::shared_ptr<LocalTrackPreGain> preGain)
 {
     localCancel.store(false);
-    localThread = std::thread([window, path = std::move(path), generation] {
-        const auto result = PlayFile(window, path, generation);
+    localThread = std::thread([window, path = std::move(path), generation, startMs, retainTrackInfo,
+        preGain = std::move(preGain)] {
+        const auto result = PlayFile(window, path, generation, startMs, retainTrackInfo, preGain);
         PostLocalUpdate(window, { result, generation });
     });
 }
@@ -1039,7 +1755,7 @@ void CancelLocalPlaybackWorker()
     localCancel.store(true);
 }
 
-void StopLocalPlaybackWorker(bool keepSpectrum)
+LocalPlaybackStopPosition StopLocalPlaybackWorker(bool keepSpectrum)
 {
     CancelLocalPlaybackWorker();
     if (localThread.joinable()) localThread.join();
@@ -1049,6 +1765,9 @@ void StopLocalPlaybackWorker(bool keepSpectrum)
     }
     std::lock_guard lock(playbackUpdatesMutex);
     playbackUpdates.clear();
+    const auto position = localStopPosition;
+    localStopPosition = {};
+    return position;
 }
 
 std::vector<LocalPlaybackUpdate> TakeLocalPlaybackUpdates()

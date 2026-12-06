@@ -14,6 +14,7 @@
 #define IDR_CONTEXT_MENU                130
 #define IDD_DIALOG_SETTING              131
 #define IDD_LOCAL_COVER                 132
+#define IDI_PLAYLIST                    133
 #define IDC_STATIC_IMG                  1000
 #define IDC_STATIC_SDL                  1001
 #define IDC_LIST_URL                    1002
@@ -74,6 +75,8 @@
 #define IDC_PLAYLIST_BACK               1061
 #define IDC_PLAYLIST_REFRESH            1062
 #define IDC_PLAYLIST_LABEL              1063
+#define IDC_LOCAL_SEEK                  1064
+#define IDC_CHECK_LOCAL_PREGAIN       1065
 #define ID_LISTBOX_COPY                 32771
 #define ID_LIST_URL_DELETE_STATION      32772
 #define ID_LIST_URL_ADD_STATION         32773
@@ -86,9 +89,9 @@
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NO_MFC                     1
-#define _APS_NEXT_RESOURCE_VALUE        133
+#define _APS_NEXT_RESOURCE_VALUE        134
 #define _APS_NEXT_COMMAND_VALUE         32777
-#define _APS_NEXT_CONTROL_VALUE         1064
+#define _APS_NEXT_CONTROL_VALUE         1066
 #define _APS_NEXT_SYMED_VALUE           110
 #endif
 #endif

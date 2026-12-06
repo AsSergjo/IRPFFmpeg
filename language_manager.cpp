@@ -11,7 +11,7 @@
 #include <map>
 #include <mutex>
 
-std::wstring g_languageId = L"russian";
+std::wstring g_languageId = L"english";
 
 static std::map<std::string, std::wstring> g_languageStrings;
 static std::vector<LanguageOption> g_languageOptions;
@@ -114,7 +114,7 @@ static const char* GetDefaultRussianLanguageText()
         "tooltip.next_station=Перейти к следующей станции в списке\n"
         "tooltip.previous_station=Вернуться к ранее звучавшей станции\n"
         "tooltip.record=Начать или остановить запись текущего потока\n"
-        "tooltip.volume=Громкость: левый клик тише, правый громче. Можно перетащить бегунок или использовать колесо и стрелки.\n"
+        "tooltip.volume=Громкость: левый клик громче, правый тише. Можно использовать колесо мыши и клавиши со стрелками.\n"
         "tooltip.equalizer=Открыть шестиполосный параметрический эквалайзер\n"
         "tooltip.settings=Открыть настройки программы\n"
         "tooltip.compact.restore=Вернуться в обычный режим\n"
@@ -245,7 +245,7 @@ static const char* GetDefaultEnglishLanguageText()
         "tooltip.next_station=Switch to the next station in the list\n"
         "tooltip.previous_station=Return to the previously played station\n"
         "tooltip.record=Start or stop recording the current stream\n"
-        "tooltip.volume=Volume: left click to lower, right click to raise. Drag the thumb or use the wheel or arrow keys.\n"
+        "tooltip.volume=Volume: left click to raise, right click to lower. You can also use the mouse wheel or arrow keys.\n"
         "tooltip.equalizer=Open the six-band parametric equalizer\n"
         "tooltip.settings=Open program settings\n"
         "tooltip.compact.restore=Return to normal mode\n"

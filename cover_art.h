@@ -40,8 +40,11 @@ struct LocalArtworkCandidates {
     bool HasMore() const { return next < urls.size(); }
 };
 
+enum class LocalArtworkSearch { TaggedVersion, OriginalVersion };
+
 LocalArtworkCandidates FindLocalArtworkCandidates(const std::wstring& artist, const std::wstring& title,
-    const std::wstring& album, const std::function<bool()>& wanted);
+    const std::wstring& album, const std::function<bool()>& wanted,
+    LocalArtworkSearch search = LocalArtworkSearch::TaggedVersion);
 LocalArtworkImage LoadNextLocalArtwork(LocalArtworkCandidates& candidates, const std::function<bool()>& wanted);
 
 void StartCoverArtworkWorkers();

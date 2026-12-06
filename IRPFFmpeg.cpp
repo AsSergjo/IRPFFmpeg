@@ -17,6 +17,7 @@
 #include <shobjidl.h>
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -53,11 +54,13 @@
 
 const int MAX_RECONNECT_ATTEMPTS = 3;
 const int RECONNECT_DELAY_MS = 2000;
-const wchar_t MAIN_WINDOW_TITLE[] = L"IRPffmpeg v2.0.0.1";
+const wchar_t MAIN_WINDOW_TITLE[] = L"IRPffmpeg v2.1.0.0";
 
 #define ID_TIMER_METADATA 4
 #define IDT_COVER_RESTORE 5
 #define IDT_TRACK_TOAST_HIDE 6
+static constexpr UINT_PTR kMissingLocalTrackTimer = 8;
+static constexpr UINT kMissingLocalTrackNoticeMs = 5000;
 static constexpr UINT kTrayIconId = 1;
 static constexpr int kTrackToastSize = 400;
 static constexpr int kTrackToastMargin = 18;
@@ -117,10 +120,11 @@ static unsigned long g_stationArtworkGeneration = 0;
 static std::wstring g_displayedStationArtworkUrl;
 bool g_enableStereoWidth = true;
 bool g_enableSpeechIntelligibilityCompressor = false;
-bool g_enableLufsGainNormalizer = false;
-bool g_enableExciter = false;
-bool g_enableDeepBass = false;
-bool g_enableLimiterGainRider = true;
+bool g_enableLufsGainNormalizer = true;
+bool g_enableLocalPreGain = true;
+bool g_enableExciter = true;
+bool g_enableDeepBass = true;
+bool g_enableLimiterGainRider = false;
 bool g_enableIcyStationNameUpdates = true;
 bool g_minimizeToTray = true;
 bool g_showTrackToast = true;
@@ -132,7 +136,7 @@ int g_compactModeY = 0;
 bool g_trackToastPositionSaved = false;
 int g_trackToastX = 0;
 int g_trackToastY = 0;
-int g_stereoWidthPercent = 30;
+int g_stereoWidthPercent = 15;
 std::thread g_playbackThread;
 std::string g_currentUrl;
 
@@ -146,6 +150,11 @@ struct PlaybackRequest {
     unsigned long generation = 0;
     std::string url;
     std::wstring path;
+    int64_t startMs = 0;
+    bool retainTrackInfo = false;
+    std::shared_ptr<LocalTrackPreGain> preGain;
+    HWND localCoverDialog = nullptr;
+    unsigned long stopTargetGeneration = 0;
 };
 static std::vector<PlaybackRequest> g_controlVector;
 static std::mutex ControlVectorMutex;
@@ -155,6 +164,7 @@ static std::mutex g_stopPlaybackMutex;
 // -------------------------------
 static HFONT hListboxFont = NULL; // Font for listbox items
 static HIMAGELIST g_hPlaylistRowHeightImageList = NULL;
+static HIMAGELIST g_hCatalogRowHeightImageList = nullptr;
 const int TITLE_HEIGHT = 0;
 
 bool rec_is_flac = false;
@@ -225,8 +235,11 @@ static bool g_localAdvanceOnError = false;
 static LocalTrackQueue g_localQueue;
 static LocalTrackInfo g_localNowPlaying;
 static bool g_localTrackInfoReady = false;
+static std::shared_ptr<LocalTrackPreGain> g_localTrackPreGain;
+static std::optional<double> g_localPreGainDb;
 static unsigned long g_localGeneration = 0;
 static int g_localElapsedSeconds = 0;
+static int64_t g_localPositionMs = 0;
 
 struct LocalBrowseRow {
     std::wstring path, name;
@@ -241,11 +254,13 @@ static std::deque<size_t> g_localThumbnailOrder;
 static std::vector<std::wstring> g_unavailableLocalFolders;
 static unsigned g_localFolderRevision = 0;
 static bool g_localFolderLoading = false;
+static bool g_localFolderRefreshing = false;
 enum class LocalFolderRestore { Pending, Loading, Done };
 static LocalFolderRestore g_localFolderRestore = LocalFolderRestore::Pending;
 static int g_localProbeTop = -1;
 static std::wstring g_localFolderSelection;
 static std::wstring g_localSubfolderToSelect;
+static std::wstring g_missingLocalTrackName;
 static std::wstring g_nowPlayingStatus = L"Остановлено";
 static std::wstring g_nowPlayingStreamInfo;
 static std::wstring g_nowPlayingElapsed;
@@ -1218,6 +1233,9 @@ static std::wstring FormatPlaybackTime(int seconds)
 
 static NowPlayingBarState GetNowPlayingBarState()
 {
+    if (!g_missingLocalTrackName.empty()) {
+        return { TrString("folders.file_missing", L"Файл не найден:") + L" " + g_missingLocalTrackName };
+    }
     const bool isRunning = g_localMode ? g_localInProgress : running.load();
     const bool showLufsStatus =
         g_enableLufsGainNormalizer && isRunning && !g_lufsNormalizerStatus.empty();
@@ -1227,7 +1245,12 @@ static NowPlayingBarState GetNowPlayingBarState()
         if (g_localNowPlaying.durationSeconds > 0) {
             barText += L" / " + FormatPlaybackTime(g_localNowPlaying.durationSeconds);
         }
-        if (showLufsStatus) {
+        if (isRunning && g_localPreGainDb) {
+            wchar_t gain[32]{};
+            swprintf_s(gain, L"   PG %+.1f dB", *g_localPreGainDb);
+            barText += gain;
+        }
+        if (showLufsStatus && (!g_localTrackPreGain || kAllowLocalLufsWithPreGain)) {
             barText += L"   " + g_lufsNormalizerStatus;
         }
         return { std::move(barText), false };
@@ -1481,6 +1504,7 @@ static void ApplySettingsDialogLanguage(HWND hDlg)
     SetDlgItemTextW(hDlg, IDC_CHECK_DEEP_BASS, Tr("settings.effect.deep_bass", L" DeepBass / Глубокий Бас"));
     SetDlgItemTextW(hDlg, IDC_CHECK_SPEECH_INTELLIGIBILITY_COMPRESSOR, Tr("settings.effect.speech_intelligibility_compressor", L" Компрессор разборчивости речи"));
     SetDlgItemTextW(hDlg, IDC_CHECK_LUFS_GAIN_NORMALIZER, Tr("settings.effect.lufs_gain_normalizer", L" LUFS-нормализация станций"));
+    SetDlgItemTextW(hDlg, IDC_CHECK_LOCAL_PREGAIN, Tr("settings.effect.local_pregain", L" Предвыравнивание громкости файлов"));
     SetDlgItemTextW(hDlg, IDC_CHECK_LIMITER_GAIN_RIDER, Tr("settings.effect.gain_rider", L" GainRider / Контроль Пиков"));
     SetDlgItemTextW(hDlg, IDC_CHECK_MINIMIZE_TO_TRAY, Tr("settings.program.minimize_to_tray", L" При минимизации отправлять в трей"));
     SetDlgItemTextW(hDlg, IDC_CHECK_SHOW_TRACK_TOAST, Tr("settings.program.show_track_toast", L" В трее и компактном режиме показывать обложку"));
@@ -1549,7 +1573,7 @@ static void SetupMainDialogTooltips(HWND hDlg)
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_PREVIOUS_STATION), previous.c_str());
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_REC), Tr("tooltip.record", L"Начать или остановить запись текущего потока"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_VOLUME),
-        Tr("tooltip.volume", L"Громкость: левый клик тише, правый громче. Можно перетащить бегунок или использовать колесо и стрелки."));
+        Tr("tooltip.volume", L"Громкость"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_EQ), Tr("tooltip.equalizer", L"Открыть шестиполосный параметрический эквалайзер"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_ST_SETTING), Tr("tooltip.settings", L"Открыть настройки программы"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_BUTTON_COMPACT_PREVIOUS), previous.c_str());
@@ -1572,6 +1596,7 @@ static void SetupSettingsDialogTooltips(HWND hDlg)
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_DEEP_BASS), Tr("tooltip.effect.deep_bass", L"Усилить глубину низких частот"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_SPEECH_INTELLIGIBILITY_COMPRESSOR), Tr("tooltip.effect.speech_intelligibility_compressor", L"Поднимать тихие фразы и мягко сжимать громкие для лучшей разборчивости речи"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_LUFS_GAIN_NORMALIZER), Tr("tooltip.effect.lufs_gain_normalizer", L"Медленно приводить уровень разных станций к эталону -9.00 LUFS"));
+    AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_LOCAL_PREGAIN), Tr("tooltip.effect.local_pregain", L"При запуске локального трека использовать измеренную поправку вместо динамической LUFS"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_LIMITER_GAIN_RIDER), Tr("tooltip.effect.gain_rider", L"Контролировать пики и удерживать комфортный уровень сигнала"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_MINIMIZE_TO_TRAY), Tr("tooltip.program.minimize_to_tray", L"При нажатии кнопки свернуть прятать программу в трей"));
     AddTooltip(hTooltip, hDlg, GetDlgItem(hDlg, IDC_CHECK_SHOW_TRACK_TOAST), Tr("tooltip.program.show_track_toast", L"Когда программа в трее или компактном режиме, показывать обложку при смене трека"));
@@ -1678,7 +1703,7 @@ void StartMetadataTimer();
 void StopMetadataTimer();
 
 struct FluentPalette {
-    COLORREF paper, panel, ink, subtle, line, accent, selected, onAccent;
+    COLORREF paper, panel, ink, subtle, line, accent, selected, onAccent, warning;
     bool highContrast = false;
 };
 
@@ -1691,9 +1716,10 @@ static HFONT g_hFluentStationNameFont = nullptr;
 static HFONT g_hFluentVolumeFont = nullptr;
 static HFONT g_hCompactTextFont = nullptr;
 static HBRUSH g_hFluentPaper = nullptr;
+static HBRUSH g_hFluentBrowseToolbar = nullptr;
+static HICON g_hFluentFolderIcon = nullptr;
+static HICON g_hFluentPlaylistIcon = nullptr;
 static ULONG_PTR g_fluentGdiToken = 0;
-static constexpr int kFluentVolumeLead = 24;
-static constexpr int kFluentVolumeTrail = 43;
 static constexpr int kFluentTopPadding = 14;
 static constexpr int kFluentSidePadding = 8;
 static constexpr int kFluentListOutlineRadius = 6;
@@ -1710,9 +1736,17 @@ static constexpr int kFluentRowHeight = 22;
 static constexpr int kFluentStationThumbnail = 64;
 static constexpr wchar_t kTrackThumbnailPlaceholderGlyph[] = L"\uE8D6";
 static constexpr int kFluentStationRowHeight = kFluentStationThumbnail + 8;
+static constexpr int kFluentCatalogTileSize = 48;
+static constexpr int kFluentCatalogRowHeight = kFluentCatalogTileSize + 6;
 static constexpr int kFluentFolderButtonSize = 34;
 static constexpr int kFluentFolderToolbarHeight = 38;
+static constexpr int kFluentLocalSeekHeight = 34;
+static void SyncLocalSeek(HWND hDlg);
+static void RequestVisibleLocalTracks(HWND list);
 static RECT g_fluentListPane = {};
+static RECT g_fluentBrowseToolbar = {};
+static RECT g_fluentFolderIconBounds = {};
+static RECT g_fluentPlaylistIconBounds = {};
 struct StationThumbnailEntry {
     std::vector<uint32_t> pixels;
     ULONGLONG retryAfter = 0;
@@ -1753,19 +1787,22 @@ static void ApplyFluentPalette(HWND hDlg)
     if (highContrast) {
         g_fluent = { GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_BTNFACE),
             GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_BTNSHADOW),
-            GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_HIGHLIGHTTEXT), true };
+            GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_HIGHLIGHTTEXT),
+            GetSysColor(COLOR_WINDOWTEXT), true };
     }
     else if (light) {
         g_fluent = { RGB(250,251,252), RGB(240,243,244), RGB(22,35,41),
-            RGB(83,100,106), RGB(220,228,230), RGB(7,109,128), RGB(221,234,237), RGB(250,251,252) };
+            RGB(83,100,106), RGB(220,228,230), RGB(7,109,128), RGB(221,234,237), RGB(250,251,252), RGB(156,83,88) };
     }
     else {
         g_fluent = { RGB(28,33,37), RGB(35,42,47), RGB(240,245,244),
-            RGB(174,189,191), RGB(59,71,75), RGB(123,215,229), RGB(39,55,60), RGB(28,33,37) };
+            RGB(174,189,191), RGB(59,71,75), RGB(123,215,229), RGB(39,55,60), RGB(28,33,37), RGB(216,149,152) };
     }
 
     if (g_hFluentPaper) DeleteObject(g_hFluentPaper);
     g_hFluentPaper = CreateSolidBrush(g_fluent.paper);
+    if (g_hFluentBrowseToolbar) DeleteObject(g_hFluentBrowseToolbar);
+    g_hFluentBrowseToolbar = CreateSolidBrush(g_fluent.panel);
     SetFluentSurfaceColor(g_fluent.paper);
     const BOOL darkCaption = !light && !highContrast;
     DwmSetWindowAttribute(hDlg, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkCaption, sizeof(darkCaption));
@@ -2100,35 +2137,46 @@ static void InvalidateStationRow(HWND list, int index)
     if (IntersectRect(&row, &row, &client)) InvalidateRect(list, &row, FALSE);
 }
 
-static void LayoutBrowseToolbar(HWND hDlg, int listId, int add, int back, int refresh, int label, bool inside)
+static void LayoutBrowseToolbar(HWND hDlg, int listId, int add, int back, int refresh, int label, bool inside,
+    HICON icon, RECT& iconBounds)
 {
+    iconBounds = {};
     RECT list{};
     if (!GetWindowRect(GetDlgItem(hDlg, listId), &list)) return;
     MapWindowPoints(HWND_DESKTOP, hDlg, reinterpret_cast<POINT*>(&list), 2);
     const int buttonSize = FluentPx(kFluentFolderButtonSize);
     const int toolbarHeight = FluentPx(kFluentFolderToolbarHeight);
     const int y = list.top - toolbarHeight + (toolbarHeight - buttonSize) / 2;
-    const int refreshX = list.left + buttonSize + FluentPx(4);
-    const int labelX = (inside ? refreshX : list.left) + buttonSize + FluentPx(8);
+    const int buttonX = list.left + FluentPx(4);
+    const int refreshX = buttonX + buttonSize + FluentPx(4);
+    int labelX = (inside ? refreshX : buttonX) + buttonSize + FluentPx(8);
+    const int iconSize = FluentPx(16);
+    const int iconGap = FluentPx(6);
+    if (inside && icon && list.right - labelX > iconSize + iconGap + FluentPx(8)) {
+        const int iconY = y + (buttonSize - iconSize) / 2;
+        iconBounds = { labelX, iconY, labelX + iconSize, iconY + iconSize };
+        labelX += iconSize + iconGap;
+    }
     const auto place = [&](int id, int x, int width) {
         SetWindowPos(GetDlgItem(hDlg, id), nullptr, x, y, width, buttonSize, SWP_NOACTIVATE | SWP_NOZORDER);
     };
-    place(add, list.left, buttonSize);
-    place(back, list.left, buttonSize);
+    place(add, buttonX, buttonSize);
+    place(back, buttonX, buttonSize);
     place(refresh, refreshX, buttonSize);
-    place(label, labelX, (std::max)(1, static_cast<int>(list.right) - labelX - FluentPx(6)));
+    place(label, labelX, (std::max)(1, static_cast<int>(list.right) - labelX - FluentPx(8)));
 }
 
 static void LayoutLocalFolderToolbar(HWND hDlg)
 {
     LayoutBrowseToolbar(hDlg, IDC_FOLDER_LIST, IDC_FOLDER_ADD, IDC_FOLDER_BACK,
-        IDC_FOLDER_REFRESH, IDC_FOLDER_LABEL, !g_openLocalFolder.empty());
+        IDC_FOLDER_REFRESH, IDC_FOLDER_LABEL, !g_openLocalFolder.empty(), g_hFluentFolderIcon, g_fluentFolderIconBounds);
 }
 
 static void LayoutStationPlaylistToolbar(HWND hDlg)
 {
     LayoutBrowseToolbar(hDlg, IDC_PLAYLIST_LIST, IDC_PLAYLIST_ADD, IDC_PLAYLIST_BACK,
-        IDC_PLAYLIST_REFRESH, IDC_PLAYLIST_LABEL, !g_openStationPlaylist.empty());
+        IDC_PLAYLIST_REFRESH, IDC_PLAYLIST_LABEL, !g_openStationPlaylist.empty(),
+        g_hFluentPlaylistIcon, g_fluentPlaylistIconBounds);
 }
 
 static void ShowSelectedMainList(HWND hDlg)
@@ -2161,6 +2209,7 @@ static void ShowSelectedMainList(HWND hDlg)
     SetDlgItemTextW(hDlg, IDC_PLAYLIST_LABEL, playlistLabel.c_str());
     show(IDC_LIST2, tab == 1);
     show(IDC_FOLDER_LIST, folderTab);
+    show(IDC_LOCAL_SEEK, folderTab);
     show(IDC_FOLDER_LABEL, folderTab);
     show(IDC_FOLDER_ADD, folderTab && !insideFolder);
     show(IDC_FOLDER_BACK, folderTab && insideFolder);
@@ -2168,6 +2217,7 @@ static void ShowSelectedMainList(HWND hDlg)
     const std::wstring label = insideFolder ? std::filesystem::path(g_openLocalFolder).filename().wstring() :
         Tr("main.folders", L"Папки");
     SetDlgItemTextW(hDlg, IDC_FOLDER_LABEL, label.empty() ? g_openLocalFolder.c_str() : label.c_str());
+    SyncLocalSeek(hDlg);
     InvalidateRect(tabs, nullptr, FALSE);
     InvalidateRect(hDlg, &g_fluentListPane, FALSE);
 }
@@ -2306,7 +2356,6 @@ static void LayoutFluentMainWindow(HWND hDlg)
         (std::min)(FluentPx(32), listAndSpectrumHeight - 1), FluentPx(90));
     const int listRoom = listAndSpectrumHeight - spectrumBudget;
     const int stationRoom = (std::max)(1, listRoom - FluentPx(kFluentFolderToolbarHeight));
-    const int stationsHeight = stationRoom < stationRowHeight ? stationRoom : stationRoom / stationRowHeight * stationRowHeight;
     const int historyHeight = listRoom < historyRowHeight ? listRoom : listRoom / historyRowHeight * historyRowHeight;
     const int tabsY = margin + spectrumBudget + gap;
     const int spectrumHeight = tabsY - margin + FluentPx(kFluentListTabTopInset) -
@@ -2330,10 +2379,16 @@ static void LayoutFluentMainWindow(HWND hDlg)
     place(IDC_LIST2, listX, paneY + paneInset, listWidth, historyHeight);
     const int folderY = paneY + paneInset;
     const int folderToolbar = FluentPx(kFluentFolderToolbarHeight);
-    place(IDC_LIST_URL, listX, folderY + folderToolbar, listWidth, stationsHeight);
-    place(IDC_PLAYLIST_LIST, listX, folderY + folderToolbar, listWidth, stationsHeight);
-    place(IDC_FOLDER_LIST, listX, folderY + folderToolbar, listWidth,
-        (std::max)(1, static_cast<int>(g_fluentListPane.bottom) - folderY - folderToolbar - paneInset));
+    g_fluentBrowseToolbar = { listX, folderY, listX + listWidth, folderY + folderToolbar };
+    place(IDC_LIST_URL, listX, folderY + folderToolbar, listWidth, stationRoom);
+    place(IDC_PLAYLIST_LIST, listX, folderY + folderToolbar, listWidth, stationRoom);
+    const int folderListTop = folderY + folderToolbar;
+    const int folderListBottom = (std::max)(folderListTop + 1,
+        static_cast<int>(g_fluentListPane.bottom) - paneInset);
+    const int footerHeight = (std::min)(FluentPx(kFluentLocalSeekHeight),
+        (std::max)(0, folderListBottom - folderListTop - 1));
+    place(IDC_FOLDER_LIST, listX, folderListTop, listWidth, folderListBottom - folderListTop - footerHeight);
+    place(IDC_LOCAL_SEEK, listX, folderListBottom - footerHeight, listWidth, footerHeight);
     LayoutLocalFolderToolbar(hDlg);
     LayoutStationPlaylistToolbar(hDlg);
     place(IDC_STATIC_NOW_PLAYING_BAR, 0, statusTop, rc.right, statusHeight);
@@ -2362,21 +2417,19 @@ static void LayoutFluentMainWindow(HWND hDlg)
         int id;
         int width;
     } controls[] = {
-        { IDC_BUTTON_VOLUME, 88 }, { IDC_BUTTON_REV, 32 }, { IDC_BUTTON_PP, 40 },
+        { IDC_ST_SETTING, 32 }, { IDC_BUTTON_EQ, 32 },
+        { IDC_BUTTON_VOLUME, kFluentTransportButtonHeight }, { IDC_BUTTON_REV, 32 }, { IDC_BUTTON_PP, 40 },
         { IDC_BUTTON_FORV, 32 }, { IDC_BUTTON_PREVIOUS_STATION, 32 },
-        { IDC_BUTTON_REC, 32 }, { IDC_BUTTON_EQ, 32 }, { IDC_ST_SETTING, 32 }
+        { IDC_BUTTON_REC, 32 }
     };
     const int buttonGap = FluentPx(8);
-    const int volumeLead = FluentLargePx(kFluentVolumeLead);
-    const int volumeTrail = FluentLargePx(kFluentVolumeTrail);
-    int controlsWidth = (static_cast<int>(_countof(controls)) - 1) * buttonGap + volumeLead + volumeTrail;
+    int controlsWidth = (static_cast<int>(_countof(controls)) - 1) * buttonGap;
     for (const auto& control : controls) controlsWidth += FluentLargePx(control.width);
 
     const int centeredX = (static_cast<int>(rc.right) - controlsWidth) / 2;
     int buttonX = (std::max)(FluentPx(12), centeredX);
     for (const auto& control : controls) {
-        const bool isVolume = control.id == IDC_BUTTON_VOLUME;
-        const int width = FluentLargePx(control.width) + (isVolume ? volumeLead + volumeTrail : 0);
+        const int width = FluentLargePx(control.width);
         place(control.id, buttonX, buttonY, width, buttonHeight);
         buttonX += width + buttonGap;
     }
@@ -2387,6 +2440,17 @@ static void DrawFluentChrome(HWND hDlg, HDC dc)
     RECT rc = {};
     GetClientRect(hDlg, &rc);
     FillFluentRect(dc, rc, g_fluent.paper);
+
+    const int tab = TabCtrl_GetCurSel(GetDlgItem(hDlg, IDC_MAIN_LIST_TABS));
+    if ((tab <= 0 || tab == 2) && !IsRectEmpty(&g_fluentBrowseToolbar)) {
+        FillFluentRect(dc, g_fluentBrowseToolbar, g_fluent.panel);
+        const HICON icon = tab == 2 ? g_hFluentFolderIcon : g_hFluentPlaylistIcon;
+        const auto& bounds = tab == 2 ? g_fluentFolderIconBounds : g_fluentPlaylistIconBounds;
+        if (icon && !IsRectEmpty(&bounds)) {
+            DrawIconEx(dc, bounds.left, bounds.top, icon, bounds.right - bounds.left,
+                bounds.bottom - bounds.top, 0, nullptr, DI_NORMAL);
+        }
+    }
 
     if (!IsRectEmpty(&g_fluentListPane)) {
         DrawFluentListOutline(dc, g_fluentListPane, FluentPx(kFluentListOutlineRadius));
@@ -2494,6 +2558,7 @@ static void PlayRadioStation(RadioStationRef target, bool resetReconnect = true)
         EnableWindow(GetDlgItem(g_hMainWnd, IDC_BUTTON_REC), TRUE);
         SetupMainDialogTooltips(g_hMainWnd);
         InvalidateRect(GetDlgItem(g_hMainWnd, IDC_FOLDER_LIST), nullptr, FALSE);
+        SyncLocalSeek(g_hMainWnd);
     }
     const int oldPlayingIndex = ViewedPlayingRow();
     const bool stationChanged = fromLocal || !sameStation;
@@ -2620,32 +2685,11 @@ static void ApplyFluentVolume()
     InvalidateVolumeButton();
 }
 
-struct FluentVolumeRail {
-    RECT bounds;
-    int left;
-    int right;
-    int y;
-};
-
-static FluentVolumeRail GetFluentVolumeRail(HWND hwnd)
-{
-    RECT rc = {};
-    GetClientRect(hwnd, &rc);
-    const int left = static_cast<int>(rc.left) + FluentLargePx(kFluentVolumeLead);
-    const int right = static_cast<int>(rc.right) - FluentLargePx(kFluentVolumeTrail);
-    const int halfWidth = (std::max)(0, (right - left) / 2);
-    const int inset = (std::min)(FluentPx(12), halfWidth);
-    return { rc, left + inset, right - inset, static_cast<int>(rc.top + rc.bottom) / 2 };
-}
-
 enum class VolumeClick { None, Lower, Raise };
 
 static struct {
     VolumeClick button = VolumeClick::None;
-    int startX = 0;
-    int dragOffset = 0;
     int wheelRemainder = 0;
-    bool dragging = false;
     bool hot = false;
 } g_fluentVolumeInput;
 
@@ -2665,13 +2709,6 @@ static LRESULT CALLBACK FluentVolumeSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
 {
     auto& input = g_fluentVolumeInput;
     const auto position = [&] { return static_cast<int>(SendMessageW(hwnd, TBM_GETPOS, 0, 0)); };
-    const auto dragTo = [&](int x) {
-        const auto rail = GetFluentVolumeRail(hwnd);
-        if (rail.right > rail.left) {
-            const int start = (std::clamp)(x - input.dragOffset, rail.left, rail.right);
-            SetFluentVolumePosition(hwnd, MulDiv(start - rail.left, 100, rail.right - rail.left));
-        }
-    };
 
     switch (msg) {
     case WM_LBUTTONDOWN:
@@ -2680,25 +2717,18 @@ static LRESULT CALLBACK FluentVolumeSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
     case WM_RBUTTONDBLCLK: {
         if (input.button != VolumeClick::None) return 0;
         const bool left = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK;
-        const auto rail = GetFluentVolumeRail(hwnd);
-        const int x = GET_X_LPARAM(lParam);
-        const int y = GET_Y_LPARAM(lParam);
-        const int thumbX = rail.left + MulDiv(position(), rail.right - rail.left, 100);
-        const int hit = FluentPx(10);
         SetFocus(hwnd);
         SetCapture(hwnd);
         if (GetCapture() != hwnd) return 0;
-        input.button = left ? VolumeClick::Lower : VolumeClick::Raise;
-        input.startX = x;
-        input.dragOffset = std::abs(x - thumbX) <= hit && std::abs(y - rail.y) <= hit ? x - thumbX : 0;
-        input.dragging = false;
+        input.button = left ? VolumeClick::Raise : VolumeClick::Lower;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
     case WM_MOUSEMOVE: {
-        const auto rail = GetFluentVolumeRail(hwnd);
+        RECT bounds{};
+        GetClientRect(hwnd, &bounds);
         const POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        const bool hot = PtInRect(&rail.bounds, point) != FALSE;
+        const bool hot = PtInRect(&bounds, point) != FALSE;
         if (hot != input.hot) {
             input.hot = hot;
             if (hot) {
@@ -2707,31 +2737,19 @@ static LRESULT CALLBACK FluentVolumeSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
             }
             InvalidateRect(hwnd, nullptr, FALSE);
         }
-        if (input.button == VolumeClick::Lower && GetCapture() == hwnd) {
-            // A left press becomes a drag only after intentional horizontal movement.
-            const int threshold = (std::max)(2, GetSystemMetricsForDpi(SM_CXDRAG, g_fluentDpi));
-            if (!input.dragging && std::abs(point.x - input.startX) >= threshold) {
-                input.dragging = true;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            if (input.dragging) dragTo(point.x);
-        }
-        break;
+        return 0;
     }
     case WM_LBUTTONUP:
     case WM_RBUTTONUP: {
-        const auto button = msg == WM_LBUTTONUP ? VolumeClick::Lower : VolumeClick::Raise;
+        const auto button = msg == WM_LBUTTONUP ? VolumeClick::Raise : VolumeClick::Lower;
         if (input.button != button || GetCapture() != hwnd) return 0;
         const POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        const auto rail = GetFluentVolumeRail(hwnd);
-        if (input.dragging) {
-            dragTo(point.x);
-        }
-        else if (PtInRect(&rail.bounds, point)) {
+        RECT bounds{};
+        GetClientRect(hwnd, &bounds);
+        if (PtInRect(&bounds, point)) {
             SetFluentVolumePosition(hwnd, position() + (button == VolumeClick::Lower ? -kFluentVolumeStep : kFluentVolumeStep));
         }
         input.button = VolumeClick::None;
-        input.dragging = false;
         ReleaseCapture();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -2752,7 +2770,6 @@ static LRESULT CALLBACK FluentVolumeSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
         break;
     case WM_CAPTURECHANGED:
         input.button = VolumeClick::None;
-        input.dragging = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         break;
     case WM_CONTEXTMENU:
@@ -2774,46 +2791,47 @@ static LRESULT CALLBACK FluentVolumeSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
 
 static void DrawFluentVolume(HWND hwnd, HDC target)
 {
-    const auto rail = GetFluentVolumeRail(hwnd);
-    const int width = rail.bounds.right - rail.bounds.left;
-    const int height = rail.bounds.bottom - rail.bounds.top;
+    RECT bounds{};
+    GetClientRect(hwnd, &bounds);
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
     if (width <= 0 || height <= 0) return;
 
-    HDC buffer = CreateCompatibleDC(target);
-    HBITMAP bitmap = buffer ? CreateCompatibleBitmap(target, width, height) : nullptr;
-    HDC dc = bitmap ? buffer : target;
-    const auto oldBitmap = bitmap ? SelectObject(buffer, bitmap) : nullptr;
+    const HDC buffer = CreateCompatibleDC(target);
+    const HBITMAP bitmap = buffer ? CreateCompatibleBitmap(target, width, height) : nullptr;
+    const HGDIOBJ oldBitmap = bitmap ? SelectObject(buffer, bitmap) : nullptr;
+    const bool buffered = oldBitmap && oldBitmap != HGDI_ERROR;
+    const HDC dc = buffered ? buffer : target;
+    FillFluentRect(dc, bounds, g_fluent.paper);
+
     const int position = static_cast<int>(SendMessageW(hwnd, TBM_GETPOS, 0, 0));
-    const int x = rail.left + MulDiv(position, rail.right - rail.left, 100);
-    const int y = rail.y;
-    const int trackHeight = FluentPx(5);
-    const int trackTop = y - trackHeight / 2;
-    const int trackBottom = trackTop + trackHeight;
-    const int trackRadius = (trackHeight + 1) / 2;
-    const auto drawThumb = [&](int radius, COLORREF fill) {
-        FillFluentShape(dc, { x - radius, y - radius, x + radius, y + radius }, fill, radius);
-    };
+    const bool focused = GetFocus() == hwnd && !(SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+    const bool active = focused || g_fluentVolumeInput.hot || g_fluentVolumeInput.button != VolumeClick::None;
+    const float diameter = static_cast<float>((std::min)(width, height) - FluentPx(10));
+    if (g_fluentGdiToken && position > 0 && diameter > 0.0f) {
+        const bool dark = g_fluent.paper == RGB(28,33,37);
+        const COLORREF color = g_fluent.highContrast ? g_fluent.accent :
+            dark ? (active ? RGB(126,233,218) : RGB(96,211,197)) :
+                   (active ? RGB(10,112,107) : RGB(23,145,139));
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(color), GetGValue(color), GetBValue(color)),
+            3.6f * g_fluentDpi / 96.0f);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        graphics.DrawArc(&pen, Gdiplus::RectF((width - diameter) / 2.0f, (height - diameter) / 2.0f,
+            diameter, diameter), 135.0f, 270.0f * position / 100.0f);
+    }
 
-    FillFluentRect(dc, rail.bounds, g_fluent.paper);
-    DrawUiIcon(dc, { 0, 0, FluentLargePx(kFluentVolumeLead), height },
-        L'\uE995', FluentLargePx(16), g_fluent.ink);
-    const std::wstring percent = std::to_wstring(position) + L"%";
-    DrawFluentText(dc, { width - FluentLargePx(kFluentVolumeTrail) + FluentPx(6), 0, width, height },
-        percent.c_str(), g_hFluentVolumeFont, g_fluent.subtle);
-    const bool pressed = g_fluentVolumeInput.button != VolumeClick::None;
-    const bool keyboardFocus = GetFocus() == hwnd && !(SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
-    if (g_fluentVolumeInput.hot || pressed || keyboardFocus) drawThumb(FluentPx(11), g_fluent.selected);
-    FillFluentShape(dc, { rail.left, trackTop, rail.right, trackBottom }, g_fluent.line, trackRadius);
-    FillFluentShape(dc, { rail.left, trackTop, x, trackBottom }, g_fluent.accent, trackRadius);
-    drawThumb(FluentPx(8), g_fluent.accent);
-    drawThumb(FluentPx(6), g_fluent.paper);
-    drawThumb(FluentPx(pressed ? 4 : 3), g_fluent.accent);
+    const auto value = std::to_wstring(position);
+    DrawFluentText(dc, bounds, value.c_str(), g_hFluentVolumeFont, g_fluent.subtle, DT_CENTER);
 
-    if (bitmap) {
+    if (buffered) {
         BitBlt(target, 0, 0, width, height, buffer, 0, 0, SRCCOPY);
         SelectObject(buffer, oldBitmap);
-        DeleteObject(bitmap);
     }
+    if (bitmap) DeleteObject(bitmap);
     if (buffer) DeleteDC(buffer);
 }
 
@@ -2840,7 +2858,7 @@ static LRESULT CALLBACK FluentTransportSubclassProc(HWND hwnd, UINT msg, WPARAM 
 static bool DrawFluentTransportButton(const DRAWITEMSTRUCT* item)
 {
     const bool primary = item->CtlID == IDC_BUTTON_PP;
-    const bool folderButton = item->CtlID == IDC_FOLDER_ADD || item->CtlID == IDC_FOLDER_BACK ||
+    const bool browseButton = item->CtlID == IDC_FOLDER_ADD || item->CtlID == IDC_FOLDER_BACK ||
         item->CtlID == IDC_FOLDER_REFRESH || item->CtlID == IDC_PLAYLIST_ADD ||
         item->CtlID == IDC_PLAYLIST_BACK || item->CtlID == IDC_PLAYLIST_REFRESH;
     const bool recording = item->CtlID == IDC_BUTTON_REC && g_rec_semafor.load();
@@ -2876,18 +2894,17 @@ static bool DrawFluentTransportButton(const DRAWITEMSTRUCT* item)
     const bool pressed = (item->itemState & ODS_SELECTED) != 0;
     const bool hot = GetPropW(item->hwndItem, L"FluentHot") != nullptr;
     const auto highlight = GetFluentHighlight(hot, pressed);
-    FillFluentRect(dc, rc, g_fluent.paper);
-    if (folderButton) {
-        const COLORREF fill = pressed ? g_fluent.accent : hot ? g_fluent.selected : g_fluent.panel;
-        FillFluentShape(dc, rc, fill, FluentPx(6));
+    FillFluentRect(dc, rc, browseButton ? g_fluent.panel : g_fluent.paper);
+    const bool alwaysHighlighted = primary || browseButton;
+    const bool browsePressed = browseButton && pressed;
+    if (alwaysHighlighted || pressed || hot) {
+        const COLORREF fill = browsePressed ? g_fluent.accent :
+            alwaysHighlighted ? highlight.fill : g_fluent.selected;
+        FillFluentShape(dc, rc, fill, browseButton ? FluentPx(6) : FluentLargePx(5));
     }
-    else if (primary || pressed || hot) {
-        const COLORREF fill = primary ? highlight.fill : g_fluent.selected;
-        FillFluentShape(dc, rc, fill, FluentLargePx(5));
-    }
-    const COLORREF text = folderButton && pressed ? g_fluent.onAccent : primary ? highlight.ink :
+    const COLORREF text = browsePressed ? g_fluent.onAccent : alwaysHighlighted ? highlight.ink :
         recording ? (g_fluent.paper == RGB(28,33,37) ? RGB(255,149,153) : RGB(174,37,44)) : g_fluent.ink;
-    DrawUiIcon(dc, rc, *glyph, folderButton ? FluentPx(18) : FluentLargePx(16), text);
+    DrawUiIcon(dc, rc, *glyph, browseButton ? FluentPx(18) : FluentLargePx(16), text);
     if (kDrawFluentFocusRect && (item->itemState & ODS_FOCUS)) {
         RECT focus = rc;
         InflateRect(&focus, -FluentPx(3), -FluentPx(3));
@@ -3086,7 +3103,7 @@ static void PaintFluentPlaylistCatalog(HWND list, HDC dc, const RECT& client, co
             FluentListRowState::Normal, (state & LVIS_FOCUSED) != 0, (i & 1) != 0);
         const auto& path = g_stationPlaylistPaths[i];
         const auto name = std::filesystem::path(path).filename().wstring();
-        const int size = FluentPx(kFluentStationThumbnail);
+        const int size = FluentPx(kFluentCatalogTileSize);
         const int middle = (row.top + row.bottom) / 2;
         const int left = row.left + FluentPx(9);
         const RECT art = { left, middle - size / 2, left + size, middle - size / 2 + size };
@@ -3139,7 +3156,82 @@ static void InvalidateLocalTrackRow(HWND hDlg, const std::wstring* path)
     }
 }
 
-static void StartQueuedLocalTrack(HWND hDlg, bool afterEof)
+static void ReportMissingLocalTrack(HWND hDlg, std::wstring path)
+{
+    // Keep a missing current entry only as the anchor for Previous and Next.
+    const auto queued = std::find(g_localQueue.files.begin(), g_localQueue.files.end(), path);
+    if (queued != g_localQueue.files.end()) {
+        const auto index = queued - g_localQueue.files.begin();
+        if (index != g_localQueue.index) {
+            if (index < g_localQueue.index) --g_localQueue.index;
+            g_localQueue.files.erase(queued);
+        }
+    }
+
+    if (const auto found = g_localRowByPath.find(path); found != g_localRowByPath.end()) {
+        RemoveLocalLoudnessTrack(path);
+        const size_t index = found->second;
+        const int row = static_cast<int>(index);
+        const HWND list = GetDlgItem(hDlg, IDC_FOLDER_LIST);
+        const int selected = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        const int focused = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
+        const int mark = ListView_GetSelectionMark(list);
+        if (selected >= row) ListView_SetItemState(list, selected, 0, LVIS_SELECTED);
+        if (focused >= row) ListView_SetItemState(list, focused, 0, LVIS_FOCUSED);
+
+        g_localRows.erase(g_localRows.begin() + index);
+        g_localRowByPath.erase(found);
+        for (auto& entry : g_localRowByPath) {
+            if (entry.second > index) --entry.second;
+        }
+        g_localThumbnailOrder.erase(std::remove(g_localThumbnailOrder.begin(), g_localThumbnailOrder.end(), index),
+            g_localThumbnailOrder.end());
+        for (auto& thumbnailRow : g_localThumbnailOrder) {
+            if (thumbnailRow > index) --thumbnailRow;
+        }
+        g_localProbeTop = -1;
+        ListView_SetItemCountEx(list, static_cast<int>(g_localRows.size()), LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+        if (selected > row) ListView_SetItemState(list, selected - 1, LVIS_SELECTED, LVIS_SELECTED);
+        if (focused > row) ListView_SetItemState(list, focused - 1, LVIS_FOCUSED, LVIS_FOCUSED);
+        if (mark >= row) ListView_SetSelectionMark(list, mark == row ? -1 : mark - 1);
+        InvalidateRect(list, nullptr, FALSE);
+        SyncLocalSeek(hDlg);
+    }
+
+    g_missingLocalTrackName = std::filesystem::path(path).filename().wstring();
+    SetTimer(hDlg, kMissingLocalTrackTimer, kMissingLocalTrackNoticeMs, nullptr);
+    InvalidateNowPlayingBar(hDlg, false);
+}
+
+static bool CheckLocalTrackAvailable(HWND hDlg, const std::wstring& path)
+{
+    if (!IsLocalTrackMissing(path)) return true;
+    ReportMissingLocalTrack(hDlg, path);
+    return false;
+}
+
+static void UpdateLocalLoudnessPriority(HWND hDlg, bool queueFirst = false)
+{
+    if (!g_enableLocalPreGain) return;
+    std::vector<std::wstring> priority;
+    const auto add = [&](const std::wstring& path) {
+        if (std::find(priority.begin(), priority.end(), path) == priority.end()) priority.push_back(path);
+    };
+    if (!queueFirst) {
+        const int row = ListView_GetNextItem(GetDlgItem(hDlg, IDC_FOLDER_LIST), -1, LVNI_SELECTED);
+        if (row >= 0 && static_cast<size_t>(row) < g_localRows.size() && !g_localRows[row].isFolder) {
+            add(g_localRows[row].path);
+            if (static_cast<size_t>(row) + 1 < g_localRows.size()) add(g_localRows[row + 1].path);
+        }
+    }
+    if (g_localMode && !g_localQueue.removed) {
+        if (const auto* path = g_localQueue.Current()) add(*path);
+        if (g_localQueue.CanStep(1)) add(g_localQueue.files[g_localQueue.index + 1]);
+    }
+    PrioritizeLocalLoudness(std::move(priority));
+}
+
+static void StartQueuedLocalTrack(HWND hDlg, bool afterEof, int64_t startMs = 0)
 {
     const auto* path = g_localQueue.Current();
     if (!path || g_localQueue.removed) return;
@@ -3150,8 +3242,11 @@ static void StartQueuedLocalTrack(HWND hDlg, bool afterEof)
     }
     g_localMode = g_localInProgress = g_localAutoAdvance = true;
     g_localAdvanceOnError = afterEof;
-    g_localElapsedSeconds = 0;
+    g_localPositionMs = startMs;
+    g_localElapsedSeconds = static_cast<int>(startMs / 1000);
     g_localTrackInfoReady = false;
+    g_localTrackPreGain = g_enableLocalPreGain ? std::make_shared<LocalTrackPreGain>() : nullptr;
+    g_localPreGainDb.reset();
     g_localNowPlaying = {};
     g_localNowPlaying.title = std::filesystem::path(*path).stem().wstring();
     g_nowPlayingStatus = TrString("folders.opening", L"Открытие файла...");
@@ -3163,38 +3258,263 @@ static void StartQueuedLocalTrack(HWND hDlg, bool afterEof)
     InvalidateLocalTrackRow(hDlg, path);
     if (fromRadio) SetupMainDialogTooltips(hDlg);
     UpdateLocalPlaybackEffects();
-    g_localGeneration = QueuePlaybackRequest({ PlaybackRequestKind::Local, 0, {}, *path });
+    UpdateLocalLoudnessPriority(hDlg, true);
+    g_localGeneration = QueuePlaybackRequest({ PlaybackRequestKind::Local, 0, {}, *path, startMs,
+        false, g_localTrackPreGain });
+    SyncLocalSeek(hDlg);
     UpdatePlayPauseButtonIcon(hDlg);
     InvalidateNowPlayingBar(hDlg);
 }
 
-static void StartLocalRow(HWND hDlg, int row)
+static void StartLocalRow(HWND hDlg, int row, int64_t startMs = 0)
 {
     if (g_openLocalFolder.empty() || row < 0 || static_cast<size_t>(row) >= g_localRows.size() ||
         g_localRows[row].isFolder) return;
+    if (!CheckLocalTrackAvailable(hDlg, g_localRows[row].path)) return;
     InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
     g_localQueue = {};
     g_localQueue.rootFolder = g_localFolderSelection;
+    g_localQueue.folder = g_openLocalFolder;
     for (size_t i = 0; i < g_localRows.size(); ++i) {
         const auto& entry = g_localRows[i];
         if (entry.isFolder) continue;
         if (i == static_cast<size_t>(row)) g_localQueue.index = static_cast<int>(g_localQueue.files.size());
         g_localQueue.files.push_back(entry.path);
     }
-    StartQueuedLocalTrack(hDlg, false);
+    StartQueuedLocalTrack(hDlg, false, startMs);
 }
 
-static void StepLocalTrack(HWND hDlg, int direction, bool afterEof = false)
+static void ResumeQueuedLocalTrack(HWND hDlg)
 {
-    if (!g_localQueue.CanStep(direction)) return;
-    InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
-    g_localQueue.index += direction;
-    StartQueuedLocalTrack(hDlg, afterEof);
-    const auto row = g_localRowByPath.find(*g_localQueue.Current());
-    const HWND list = GetDlgItem(hDlg, IDC_FOLDER_LIST);
-    if (row != g_localRowByPath.end() && IsWindowVisible(list)) {
-        ListView_EnsureVisible(list, static_cast<int>(row->second), FALSE);
+    const auto* path = g_localQueue.Current();
+    if (path && !g_localQueue.removed && CheckLocalTrackAvailable(hDlg, *path)) {
+        StartQueuedLocalTrack(hDlg, false);
     }
+}
+
+static struct {
+    std::wstring path;
+    LocalWaveform waveform;
+    int64_t duration = 0;
+    int hoverX = -1;
+    bool syncPending = false;
+} g_localSeek;
+
+static void SyncLocalSeek(HWND hDlg)
+{
+    const HWND seek = GetDlgItem(hDlg, IDC_LOCAL_SEEK);
+    if (!seek || CompactModeIsActive() || !(GetWindowLongPtrW(seek, GWL_STYLE) & WS_VISIBLE)) return;
+    const int row = ListView_GetNextItem(GetDlgItem(hDlg, IDC_FOLDER_LIST), -1, LVNI_SELECTED);
+    const auto* playing = g_localInProgress ? g_localQueue.Current() : nullptr;
+    const std::wstring* path = playing;
+    int64_t duration = playing ? g_localNowPlaying.durationMs : 0;
+    if (!playing && !g_openLocalFolder.empty() && row >= 0 &&
+        static_cast<size_t>(row) < g_localRows.size() && !g_localRows[row].isFolder) {
+        path = &g_localRows[row].path;
+        duration = g_localRows[row].info.durationMs;
+    }
+    if (playing && !duration) {
+        const auto found = g_localRowByPath.find(*playing);
+        if (found != g_localRowByPath.end()) duration = g_localRows[found->second].info.durationMs;
+    }
+    const auto wanted = path ? *path : std::wstring{};
+    if (!SameLocalPath(wanted, g_localSeek.path)) {
+        g_localSeek.path = wanted;
+        g_localSeek.waveform = {};
+        g_localSeek.hoverX = -1;
+        RequestLocalWaveform(hDlg, wanted);
+    }
+    g_localSeek.duration = g_localSeek.waveform.durationMs > 0 ? g_localSeek.waveform.durationMs : duration;
+    const bool enabled = g_localSeek.duration > 0;
+    if (enabled != (IsWindowEnabled(seek) != FALSE)) {
+        if (!enabled && GetFocus() == seek) SetFocus(GetDlgItem(hDlg, IDC_FOLDER_LIST));
+        EnableWindow(seek, enabled);
+    }
+    InvalidateRect(seek, nullptr, FALSE);
+}
+
+static int64_t LocalSeekTimeAt(const RECT& wave, int x)
+{
+    const int span = wave.right - wave.left;
+    return span > 0 ? av_rescale(g_localSeek.duration,
+        std::clamp(x - static_cast<int>(wave.left), 0, span), span) : 0;
+}
+
+static void SeekLocalTrack(HWND hDlg, int64_t time)
+{
+    const auto duration = g_localSeek.duration;
+    if (duration <= 0) return;
+    // Keep an audible tail so clicking the far edge isn't a disguised Next command.
+    const int64_t target = std::clamp(time, int64_t{}, duration - (std::min)(duration, int64_t{ 100 }));
+    if (g_localInProgress) {
+        const auto* path = g_localQueue.Current();
+        if (!path || !SameLocalPath(*path, g_localSeek.path)) return;
+        if (!CheckLocalTrackAvailable(hDlg, *path)) return;
+        g_localAdvanceOnError = false;
+        g_localPositionMs = target;
+        g_localElapsedSeconds = static_cast<int>(target / 1000);
+        g_localGeneration = QueuePlaybackRequest({ PlaybackRequestKind::Local, 0, {}, *path, target,
+            g_localTrackInfoReady, g_localTrackPreGain });
+        InvalidateNowPlayingBar(hDlg, false);
+        InvalidateRect(GetDlgItem(hDlg, IDC_LOCAL_SEEK), nullptr, FALSE);
+    }
+    else {
+        const int row = ListView_GetNextItem(GetDlgItem(hDlg, IDC_FOLDER_LIST), -1, LVNI_SELECTED);
+        if (row >= 0 && static_cast<size_t>(row) < g_localRows.size() &&
+            SameLocalPath(g_localRows[row].path, g_localSeek.path)) StartLocalRow(hDlg, row, target);
+    }
+}
+
+static LRESULT CALLBACK LocalSeekProc(HWND seek, UINT message, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR)
+{
+    const HWND dialog = GetParent(seek);
+    RECT area{};
+    GetClientRect(seek, &area);
+    const int inset = (std::min)(FluentPx(8), static_cast<int>(area.right) / 4);
+    const RECT wave{ inset, FluentPx(2), area.right - inset, area.bottom - FluentPx(4) };
+    const int width = wave.right - wave.left;
+    const int height = wave.bottom - wave.top;
+    const int64_t duration = g_localSeek.duration;
+    const auto position = std::clamp(g_localInProgress ? g_localPositionMs : int64_t{}, int64_t{}, duration);
+    switch (message) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        const HDC windowDc = BeginPaint(seek, &ps);
+        const HDC dc = CreateCompatibleDC(windowDc);
+        const HBITMAP buffer = dc && area.right > 0 && area.bottom > 0
+            ? CreateCompatibleBitmap(windowDc, area.right, area.bottom) : nullptr;
+        const HDC target = buffer ? dc : windowDc;
+        const auto oldBitmap = buffer ? SelectObject(dc, buffer) : nullptr;
+        FillFluentRect(target, area, g_fluent.paper);
+        if (width > 0 && height > 0) {
+            const int played = duration ? static_cast<int>(av_rescale(position, width, duration)) : 0;
+            const bool light = !g_fluent.highContrast && g_fluent.paper == RGB(250,251,252);
+            const COLORREF playedColor = light ? RGB(120,165,169) : g_fluent.accent;
+            const COLORREF hoverColor = light ? playedColor : g_fluent.ink;
+            const auto& peaks = g_localSeek.waveform.peaks;
+            if (peaks.empty()) {
+                const int y = wave.bottom - (std::min)(FluentPx(2), height);
+                FillFluentRect(target, { wave.left, y, wave.right, wave.bottom }, g_fluent.line);
+                if (played > 0) {
+                    FillFluentRect(target, { wave.left, y, wave.left + played, wave.bottom }, playedColor);
+                }
+            }
+            else {
+                const int gap = FluentPx(2);
+                const int count = (std::min)((width + gap) / (gap + 1),
+                    2 * (std::max)(1, (width + FluentPx(5)) / FluentPx(10)));
+                const int minBarHeight = (std::min)(FluentPx(3), height);
+                const auto pending = g_fluent.highContrast ? g_fluent.subtle :
+                    light ? RGB(189,203,205) : MixFluentColors(g_fluent.accent, g_fluent.paper, 52);
+                for (int i = 0; i < count; ++i) {
+                    const size_t first = static_cast<size_t>(i) * peaks.size() / count;
+                    const size_t end = (std::max)(first + 1,
+                        static_cast<size_t>(i + 1) * peaks.size() / count);
+                    // Average the cached peaks in each column so a single loud sample won't flatten the shape.
+                    const int sum = std::accumulate(peaks.begin() + first, peaks.begin() + end, 0);
+                    const int top = wave.bottom - minBarHeight -
+                        MulDiv(sum, height - minBarHeight, static_cast<int>((end - first) * 255));
+                    const int left = (width + gap) * i / count;
+                    const int right = (width + gap) * (i + 1) / count - gap;
+                    const int split = std::clamp(played, left, right);
+                    if (split > left) {
+                        FillFluentRect(target, { wave.left + left, top, wave.left + split, wave.bottom }, playedColor);
+                    }
+                    if (split < right) {
+                        FillFluentRect(target, { wave.left + split, top, wave.left + right, wave.bottom }, pending);
+                    }
+                }
+            }
+            if (duration > 0) {
+                if (g_localInProgress) {
+                    const int x = wave.left + (std::min)(played, width - 1);
+                    FillFluentRect(target, { x, wave.top, x + 1, wave.bottom }, playedColor);
+                }
+                const int hover = g_localSeek.hoverX;
+                if (hover >= wave.left && hover < wave.right) {
+                    FillFluentRect(target, { hover, wave.top, hover + 1, wave.bottom }, hoverColor);
+                }
+            }
+        }
+        if (buffer) {
+            BitBlt(windowDc, 0, 0, area.right, area.bottom, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, oldBitmap);
+            DeleteObject(buffer);
+        }
+        if (dc) DeleteDC(dc);
+        EndPaint(seek, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (duration > 0 && width > 0) {
+            const int x = std::clamp(GET_X_LPARAM(lParam), static_cast<int>(wave.left),
+                static_cast<int>(wave.right) - 1);
+            if (g_localSeek.hoverX < 0) {
+                TRACKMOUSEEVENT tracking{ sizeof(tracking), TME_LEAVE, seek, 0 };
+                TrackMouseEvent(&tracking);
+            }
+            if (g_localSeek.hoverX != x) {
+                g_localSeek.hoverX = x;
+                InvalidateRect(seek, nullptr, FALSE);
+            }
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        g_localSeek.hoverX = -1;
+        InvalidateRect(seek, nullptr, FALSE);
+        return 0;
+    case WM_SETCURSOR:
+        if (duration > 0 && LOWORD(lParam) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        if (duration > 0) {
+            SetFocus(seek);
+            SetCapture(seek);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == seek) {
+            ReleaseCapture();
+            const POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (duration > 0 && width > 0 && PtInRect(&area, point)) SeekLocalTrack(dialog, LocalSeekTimeAt(wave, point.x));
+        }
+        return 0;
+    case WM_CANCELMODE:
+        if (GetCapture() == seek) ReleaseCapture();
+        break;
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS;
+    case WM_KEYDOWN:
+        if (duration > 0 && !(lParam & (1L << 30))) {
+            switch (wParam) {
+            case VK_LEFT: SeekLocalTrack(dialog, position - 5000); return 0;
+            case VK_RIGHT: SeekLocalTrack(dialog, position + 5000); return 0;
+            case VK_HOME: SeekLocalTrack(dialog, 0); return 0;
+            case VK_END: SeekLocalTrack(dialog, duration); return 0;
+            }
+        }
+        break;
+    case WM_SHOWWINDOW:
+        if (!wParam && !g_localSeek.path.empty()) {
+            g_localSeek.path.clear();
+            g_localSeek.waveform = {};
+            g_localSeek.duration = 0;
+            g_localSeek.hoverX = -1;
+            RequestLocalWaveform(dialog, {});
+        }
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(seek, LocalSeekProc, subclassId);
+        break;
+    }
+    return DefSubclassProc(seek, message, wParam, lParam);
 }
 
 static void SelectLocalBrowseRow(HWND list, int row)
@@ -3202,6 +3522,29 @@ static void SelectLocalBrowseRow(HWND list, int row)
     ListView_SetItemState(list, row, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
     ListView_SetSelectionMark(list, row);
     ListView_EnsureVisible(list, row, FALSE);
+}
+
+static bool StepLocalTrack(HWND hDlg, int direction, bool afterEof = false)
+{
+    while (g_localQueue.CanStep(direction)) {
+        if (CheckLocalTrackAvailable(hDlg, g_localQueue.files[g_localQueue.index + direction])) break;
+    }
+    if (!g_localQueue.CanStep(direction)) return false;
+    InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
+    g_localQueue.index += direction;
+    StartQueuedLocalTrack(hDlg, afterEof);
+    const auto row = g_localRowByPath.find(*g_localQueue.Current());
+    const HWND list = GetDlgItem(hDlg, IDC_FOLDER_LIST);
+    if (row != g_localRowByPath.end()) {
+        const int next = static_cast<int>(row->second);
+        const int previous = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (previous >= 0 && previous != next) {
+            ListView_SetItemState(list, previous, 0, LVIS_FOCUSED | LVIS_SELECTED);
+            InvalidateStationRow(list, previous);
+        }
+        SelectLocalBrowseRow(list, next);
+    }
+    return true;
 }
 
 static const std::wstring* FindLocalFolderRoot(const std::wstring& folder)
@@ -3228,11 +3571,18 @@ static void SetLocalFolderView(HWND hDlg, std::wstring folder, std::wstring subf
     g_localThumbnailOrder.clear();
     g_localProbeTop = -1;
     g_localFolderLoading = !g_openLocalFolder.empty();
+    g_localFolderRefreshing = false;
+    RequestLocalLoudnessScan({});
     RequestLocalFolderScan(hDlg, ++g_localFolderRevision, g_openLocalFolder,
         restoring ? g_localFolderSelection : std::wstring{});
     const HWND list = GetDlgItem(hDlg, IDC_FOLDER_LIST);
     ListView_SetItemState(list, -1, 0, LVIS_FOCUSED | LVIS_SELECTED);
     ListView_SetSelectionMark(list, -1);
+    const auto rowHeightImages = g_localFolderLoading || !g_hCatalogRowHeightImageList
+        ? g_hPlaylistRowHeightImageList : g_hCatalogRowHeightImageList;
+    if (ListView_GetImageList(list, LVSIL_SMALL) != rowHeightImages) {
+        ListView_SetImageList(list, rowHeightImages, LVSIL_SMALL);
+    }
     ListView_SetItemCount(list, g_localFolderLoading ? 0 : static_cast<int>(g_localFolders.size()));
     if (!g_localFolderLoading) {
         for (size_t i = 0; i < g_localFolders.size(); ++i) {
@@ -3243,7 +3593,94 @@ static void SetLocalFolderView(HWND hDlg, std::wstring folder, std::wstring subf
         }
     }
     ShowSelectedMainList(hDlg);
+    UpdateLocalLoudnessPriority(hDlg);
     InvalidateRect(list, nullptr, FALSE);
+}
+
+static void ApplyLocalFolderScan(HWND list, LocalLibraryUpdate& update, bool refreshing)
+{
+    if (refreshing && !g_localRows.empty() &&
+        g_localRows.size() == update.folders.size() + update.files.size() &&
+        std::equal(update.folders.begin(), update.folders.end(), g_localRows.begin(),
+            [](const auto& path, const auto& row) { return row.isFolder && row.path == path; }) &&
+        std::equal(update.files.begin(), update.files.end(), g_localRows.begin() + update.folders.size(),
+            [](const auto& path, const auto& row) { return !row.isFolder && row.path == path; })) {
+        for (auto& row : g_localRows) row.probed = false;
+        g_localProbeTop = -1;
+        if (IsWindowVisible(list)) RequestVisibleLocalTracks(list);
+        return;
+    }
+
+    const int oldTop = refreshing ? (std::max)(0, ListView_GetTopIndex(list)) : 0;
+    const int oldSelection = refreshing ? ListView_GetNextItem(list, -1, LVNI_SELECTED) : -1;
+    const int oldFocus = refreshing ? ListView_GetNextItem(list, -1, LVNI_FOCUSED) : -1;
+    int top = oldTop, selected = -1, focused = -1, subfolderToSelect = -1;
+    std::vector<LocalBrowseRow> rows;
+    std::unordered_map<std::wstring, size_t> byPath;
+    std::deque<size_t> thumbnailOrder;
+    rows.reserve(update.folders.size() + update.files.size());
+    byPath.reserve(update.files.size());
+    const auto matches = [](int oldRow, const std::wstring& path) {
+        return oldRow >= 0 && static_cast<size_t>(oldRow) < g_localRows.size() &&
+            g_localRows[oldRow].path == path;
+    };
+    const auto append = [&](std::wstring path, bool isFolder) {
+        const auto row = static_cast<int>(rows.size());
+        if (oldTop > 0 && matches(oldTop, path)) top = row;
+        if (matches(oldSelection, path)) selected = row;
+        if (matches(oldFocus, path)) focused = row;
+        auto name = isFolder ? std::filesystem::path(path).filename().wstring() :
+            std::filesystem::path(path).stem().wstring();
+        LocalTrackInfo info;
+        if (isFolder) {
+            if (!g_localSubfolderToSelect.empty() && SameLocalPath(path, g_localSubfolderToSelect)) {
+                subfolderToSelect = row;
+            }
+        }
+        else {
+            byPath.emplace(path, rows.size());
+            if (const auto old = g_localRowByPath.find(path); old != g_localRowByPath.end()) {
+                // Keep what is already on screen until the background probe rechecks this file.
+                info = std::move(g_localRows[old->second].info);
+            }
+        }
+        rows.push_back({ std::move(path), std::move(name), isFolder, std::move(info) });
+    };
+    for (auto& path : update.folders) append(std::move(path), true);
+    for (auto& path : update.files) append(std::move(path), false);
+    for (const size_t row : g_localThumbnailOrder) {
+        const auto next = byPath.find(g_localRows[row].path);
+        if (next != byPath.end() && !rows[next->second].info.thumbnail.empty()) {
+            thumbnailOrder.push_back(next->second);
+        }
+    }
+
+    const bool visible = IsWindowVisible(list) != FALSE;
+    if (visible) SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    if (oldSelection >= 0 && oldSelection != selected) ListView_SetItemState(list, oldSelection, 0, LVIS_SELECTED);
+    if (oldFocus >= 0 && oldFocus != focused) ListView_SetItemState(list, oldFocus, 0, LVIS_FOCUSED);
+    g_localRows = std::move(rows);
+    g_localRowByPath = std::move(byPath);
+    g_localThumbnailOrder = std::move(thumbnailOrder);
+    g_localSubfolderToSelect.clear();
+    g_localProbeTop = -1;
+    const int count = static_cast<int>(g_localRows.size());
+    if (ListView_GetItemCount(list) != count) {
+        ListView_SetItemCountEx(list, count, LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+    }
+    if (refreshing) {
+        if (selected >= 0 && selected != oldSelection) ListView_SetItemState(list, selected, LVIS_SELECTED, LVIS_SELECTED);
+        if (focused >= 0 && focused != oldFocus) ListView_SetItemState(list, focused, LVIS_FOCUSED, LVIS_FOCUSED);
+        if (selected != oldSelection) ListView_SetSelectionMark(list, selected);
+        if (count > 0) {
+            const int page = (std::max)(1, ListView_GetCountPerPage(list));
+            const int delta = (std::min)(top, (std::max)(0, count - page)) - ListView_GetTopIndex(list);
+            if (delta) ListView_Scroll(list, 0, delta * FluentStationRowHeight(list));
+        }
+    }
+    else if (subfolderToSelect >= 0) SelectLocalBrowseRow(list, subfolderToSelect);
+    if (visible) SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOERASE);
 }
 
 static void ActivateLocalRow(HWND hDlg, int row)
@@ -3309,7 +3746,13 @@ static void ChooseLocalFolder(HWND hDlg)
 static void StoreLocalTrackRowInfo(HWND list, size_t row, LocalTrackInfo info)
 {
     auto& entry = g_localRows[row];
-    if (!info.thumbnail.empty() && entry.info.thumbnail.empty()) {
+    const bool redraw = info.title != entry.info.title || info.artist != entry.info.artist ||
+        info.album != entry.info.album || info.thumbnail != entry.info.thumbnail;
+    if (info.thumbnail.empty() && !entry.info.thumbnail.empty()) {
+        g_localThumbnailOrder.erase(std::remove(g_localThumbnailOrder.begin(), g_localThumbnailOrder.end(), row),
+            g_localThumbnailOrder.end());
+    }
+    else if (!info.thumbnail.empty() && entry.info.thumbnail.empty()) {
         constexpr size_t kMaxLocalThumbnails = 256;
         if (g_localThumbnailOrder.size() == kMaxLocalThumbnails) {
             auto& oldest = g_localRows[g_localThumbnailOrder.front()];
@@ -3321,7 +3764,7 @@ static void StoreLocalTrackRowInfo(HWND list, size_t row, LocalTrackInfo info)
     }
     entry.info = std::move(info);
     entry.probed = true;
-    InvalidateStationRow(list, static_cast<int>(row));
+    if (redraw) InvalidateStationRow(list, static_cast<int>(row));
 }
 
 struct LocalCoverDialogState {
@@ -3338,6 +3781,9 @@ struct LocalCoverDialogState {
     bool canEmbed = false;
     bool loading = false;
     bool saving = false;
+    unsigned long resumeGeneration = 0;
+    int64_t resumeMs = 0;
+    bool resumeAutoAdvance = false;
 
     std::shared_ptr<const LocalCoverPreview> Current() const {
         return previews.empty() ? nullptr : previews[selected];
@@ -3366,6 +3812,47 @@ static void UpdateLocalCoverActions(HWND dialog, const LocalCoverDialogState& st
     EnableWindow(GetDlgItem(dialog, IDC_LOCAL_COVER_NEXT),
         available && (state.selected + 1 < state.previews.size() || state.candidates.HasMore()));
     EnableWindow(GetDlgItem(dialog, IDCANCEL), !state.saving);
+}
+
+static void ResumeLocalPlaybackAfterCover(HWND main, LocalCoverDialogState& state, bool saved)
+{
+    const auto generation = state.resumeGeneration;
+    state.resumeGeneration = 0;
+    const auto* path = g_localQueue.Current();
+    if (!generation || generation != g_playbackGeneration.load() || g_isReallyExiting ||
+        !g_localMode || g_localInProgress || !path || !SameLocalPath(*path, state.path)) return;
+
+    const auto duration = g_localNowPlaying.durationMs;
+    const auto position = duration > 0 ? (std::min)(state.resumeMs, duration - 1) : state.resumeMs;
+    const bool retainInfo = !saved && g_localTrackInfoReady;
+    g_localInProgress = true;
+    g_localAutoAdvance = state.resumeAutoAdvance;
+    g_localAdvanceOnError = false;
+    g_localTrackInfoReady = retainInfo;
+    g_localPositionMs = position;
+    g_localElapsedSeconds = static_cast<int>(position / 1000);
+    g_nowPlayingStatus = retainInfo ? std::wstring{} : TrString("folders.opening", L"Открытие файла...");
+    g_limiterRiderStatus.clear();
+    g_lufsNormalizerStatus.clear();
+    g_localGeneration = QueuePlaybackRequest({ PlaybackRequestKind::Local, 0, {}, *path, position,
+        retainInfo, g_localTrackPreGain });
+    InvalidateLocalTrackRow(main, path);
+    SyncLocalSeek(main);
+    UpdatePlayPauseButtonIcon(main);
+    InvalidateNowPlayingBar(main);
+}
+
+static void SaveLocalCover(HWND dialog, LocalCoverDialogState& state)
+{
+    const auto token = RequestLocalCover(dialog, { LocalCoverOperation::Save, {}, state.Current() });
+    if (token) {
+        state.token = token;
+        return;
+    }
+    state.saving = false;
+    SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, Tr("local_cover.failed", L"Не удалось обработать файл."));
+    UpdateLocalCoverActions(dialog, state);
+    ResumeLocalPlaybackAfterCover(GetWindow(dialog, GW_OWNER), state, false);
 }
 
 static void ShowLocalCoverVariant(HWND dialog, LocalCoverDialogState& state)
@@ -3518,7 +4005,7 @@ static INT_PTR CALLBACK LocalCoverDialogProc(HWND dialog, UINT message, WPARAM w
     if (message == WM_INITDIALOG) {
         auto* state = reinterpret_cast<LocalCoverDialogState*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
-        SetWindowTextW(dialog, Tr("local_cover.title", L"Добавить обложку"));
+        SetWindowTextW(dialog, Tr("local_cover.title", L"Обложка трека"));
         ApplyLocalCoverChrome(dialog, *state);
         SetDlgItemTextW(dialog, IDOK, Tr("local_cover.embed", L"Встроить в файл"));
         SetDlgItemTextW(dialog, IDCANCEL, Tr("local_cover.cancel", L"Отмена"));
@@ -3609,6 +4096,30 @@ static INT_PTR CALLBACK LocalCoverDialogProc(HWND dialog, UINT message, WPARAM w
         }
         return FALSE;
     }
+    case WM_APP_LOCAL_COVER_TAGS:
+    {
+        LocalCoverFileInfo info;
+        if (wParam != state->token || !TakeLocalCoverTags(state->token, info)) return TRUE;
+        SetDlgItemTextW(dialog, IDC_LOCAL_COVER_TRACK, info.title.c_str());
+        if (!info.album.empty()) {
+            if (!info.artist.empty()) info.artist += L" \u00B7 ";
+            info.artist += info.album;
+        }
+        SetDlgItemTextW(dialog, IDC_LOCAL_COVER_ARTIST, info.artist.c_str());
+        return TRUE;
+    }
+    case WM_APP_LOCAL_COVER_STOPPED:
+        if (!state->saving || wParam != state->resumeGeneration) return TRUE;
+        if (lParam < 0 || wParam != g_playbackGeneration.load() || g_isReallyExiting) {
+            state->resumeGeneration = 0;
+            state->saving = false;
+            SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, Tr("local_cover.failed", L"Не удалось обработать файл."));
+            UpdateLocalCoverActions(dialog, *state);
+            return TRUE;
+        }
+        state->resumeMs = lParam;
+        SaveLocalCover(dialog, *state);
+        return TRUE;
     case WM_APP_LOCAL_COVER:
     {
         LocalCoverResult result;
@@ -3621,11 +4132,6 @@ static INT_PTR CALLBACK LocalCoverDialogProc(HWND dialog, UINT message, WPARAM w
         switch (result.status) {
         case LocalCoverStatus::Preview:
         {
-            const auto& preview = *result.preview;
-            SetDlgItemTextW(dialog, IDC_LOCAL_COVER_TRACK, preview.title.c_str());
-            std::wstring byline = preview.artist;
-            if (!preview.album.empty()) byline += L" \u00B7 " + preview.album;
-            SetDlgItemTextW(dialog, IDC_LOCAL_COVER_ARTIST, byline.c_str());
             state->selected = state->previews.size();
             state->previews.push_back(std::move(result.preview));
             state->canEmbed = true;
@@ -3641,6 +4147,7 @@ static INT_PTR CALLBACK LocalCoverDialogProc(HWND dialog, UINT message, WPARAM w
                 info.title = preview->title;
                 info.album = preview->album;
                 info.durationSeconds = g_localRows[found->second].info.durationSeconds;
+                info.durationMs = g_localRows[found->second].info.durationMs;
                 info.thumbnail = std::move(result.thumbnail);
                 const HWND list = GetDlgItem(GetWindow(dialog, GW_OWNER), IDC_FOLDER_LIST);
                 if (!info.thumbnail.empty()) StoreLocalTrackRowInfo(list, found->second, std::move(info));
@@ -3657,9 +4164,6 @@ static INT_PTR CALLBACK LocalCoverDialogProc(HWND dialog, UINT message, WPARAM w
         }
         case LocalCoverStatus::MissingTags:
             status = TrString("local_cover.missing_tags", L"В файле должны быть теги названия и исполнителя.");
-            break;
-        case LocalCoverStatus::AlreadyPresent:
-            status = TrString("local_cover.exists", L"В файле уже есть обложка.");
             break;
         case LocalCoverStatus::NoImage:
             state->canEmbed = !state->previews.empty();
@@ -3683,10 +4187,11 @@ static INT_PTR CALLBACK LocalCoverDialogProc(HWND dialog, UINT message, WPARAM w
         }
         SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, status.c_str());
         UpdateLocalCoverActions(dialog, *state);
+        ResumeLocalPlaybackAfterCover(GetWindow(dialog, GW_OWNER), *state, false);
         if (!result.recoveryPath.empty()) {
             const auto text = TrString("local_cover.backup", L"Копия исходного файла сохранена здесь:") +
                 L"\r\n" + result.recoveryPath;
-            MessageBoxW(dialog, text.c_str(), Tr("local_cover.title", L"Добавить обложку"), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(dialog, text.c_str(), Tr("local_cover.title", L"Обложка трека"), MB_OK | MB_ICONINFORMATION);
         }
         return TRUE;
     }
@@ -3719,19 +4224,27 @@ static INT_PTR CALLBACK LocalCoverDialogProc(HWND dialog, UINT message, WPARAM w
             return TRUE;
         }
         if (LOWORD(wParam) == IDOK) {
-            if (const auto preview = state->Current(); preview && state->canEmbed && !state->loading && !state->saving) {
+            if (state->Current() && state->canEmbed && !state->loading && !state->saving) {
+                state->saving = true;
+                UpdateLocalCoverActions(dialog, *state);
+                SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, Tr("local_cover.saving", L"Встраивание обложки…"));
                 const auto* playing = g_localMode && g_localInProgress ? g_localQueue.Current() : nullptr;
                 if (playing && SameLocalPath(*playing, state->path)) {
-                    SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS,
-                        Tr("local_cover.playing", L"Этот трек играет. Закройте окно и остановите воспроизведение."));
-                    return TRUE;
+                    state->resumeAutoAdvance = g_localAutoAdvance;
+                    g_localInProgress = g_localAutoAdvance = false;
+                    g_nowPlayingStatus = TrString("status.stopped", L"Остановлено");
+                    PlaybackRequest stop;
+                    stop.localCoverDialog = dialog;
+                    stop.stopTargetGeneration = g_localGeneration;
+                    stop.startMs = g_localPositionMs;
+                    state->resumeGeneration = QueuePlaybackRequest(std::move(stop));
+                    const HWND main = GetWindow(dialog, GW_OWNER);
+                    UpdatePlayPauseButtonIcon(main);
+                    InvalidateLocalTrackRow(main, playing);
+                    InvalidateNowPlayingBar(main);
                 }
-                const auto token = RequestLocalCover(dialog, { LocalCoverOperation::Save, {}, preview });
-                if (token) {
-                    state->token = token;
-                    state->saving = true;
-                    UpdateLocalCoverActions(dialog, *state);
-                    SetDlgItemTextW(dialog, IDC_LOCAL_COVER_STATUS, Tr("local_cover.saving", L"Встраивание обложки…"));
+                else {
+                    SaveLocalCover(dialog, *state);
                 }
             }
             return TRUE;
@@ -3778,7 +4291,7 @@ static void ShowLocalFoldersMenu(HWND hDlg, HWND list, POINT point)
     if (insideFolder) {
         if (row < 0 || static_cast<size_t>(row) >= g_localRows.size()) return;
         const auto& entry = g_localRows[row];
-        if (entry.isFolder || !entry.info.thumbnail.empty() || !SupportsLocalCoverEditing(entry.path)) return;
+        if (entry.isFolder || !SupportsLocalCoverEditing(entry.path)) return;
         trackPath = entry.path;
     }
     const HMENU menu = CreatePopupMenu();
@@ -3788,7 +4301,7 @@ static void ShowLocalFoldersMenu(HWND hDlg, HWND list, POINT point)
     constexpr UINT kAddCover = 3;
     const UINT addCommand = insideFolder ? kAddCover : kAddFolder;
     AppendMenuW(menu, MF_STRING, addCommand, insideFolder ?
-        Tr("local_cover.menu", L"Добавить обложку…") : Tr("folders.add", L"Добавить папку"));
+        Tr("local_cover.menu", L"Добавить или заменить обложку…") : Tr("folders.add", L"Добавить папку"));
     const HBITMAP addIcon = CreateMenuGlyphBitmap(hDlg, insideFolder ? L"\uEB9F" : L"\uE710");
     SetMenuItemBitmapByCommand(menu, addCommand, addIcon);
     HBITMAP removeIcon = nullptr;
@@ -3807,13 +4320,14 @@ static void ShowLocalFoldersMenu(HWND hDlg, HWND list, POINT point)
         LocalCoverDialogState state{ std::move(trackPath) };
         const INT_PTR result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_LOCAL_COVER),
             hDlg, LocalCoverDialogProc, reinterpret_cast<LPARAM>(&state));
+        ResumeLocalPlaybackAfterCover(hDlg, state, result == IDOK);
         if (result == IDOK && ShouldEnsureForeground(hDlg)) {
             SetForegroundWindow(hDlg);
         }
         if (result == IDOK && !state.savedBackupPath.empty()) {
             const auto text = TrString("local_cover.backup", L"Копия исходного файла сохранена здесь:") +
                 L"\r\n" + state.savedBackupPath;
-            MessageBoxW(hDlg, text.c_str(), Tr("local_cover.title", L"Добавить обложку"), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hDlg, text.c_str(), Tr("local_cover.title", L"Обложка трека"), MB_OK | MB_ICONINFORMATION);
         }
     }
     if (command == kAddFolder) ChooseLocalFolder(hDlg);
@@ -3837,7 +4351,7 @@ static void ShowLocalFoldersMenu(HWND hDlg, HWND list, POINT point)
 
 static void RequestVisibleLocalTracks(HWND list)
 {
-    if (g_localRows.empty()) return;
+    if (g_localFolderRefreshing || g_localRows.empty()) return;
     const int top = (std::max)(0, ListView_GetTopIndex(list));
     if (top == g_localProbeTop) return;
     g_localProbeTop = top;
@@ -3855,15 +4369,18 @@ static void PaintFluentFolders(HWND list, HDC dc, const RECT& client, const RECT
     FillFluentRect(dc, damage, g_fluent.paper);
     const bool inside = !g_openLocalFolder.empty();
     if (!ListView_GetItemCount(list)) {
-        const bool unavailable = inside && std::any_of(g_unavailableLocalFolders.begin(),
+        const bool unavailable = !g_localFolderLoading && inside && std::any_of(g_unavailableLocalFolders.begin(),
             g_unavailableLocalFolders.end(), [](const auto& path) { return SameLocalPath(path, g_openLocalFolder); });
         const wchar_t* text = g_localFolderLoading ? Tr("folders.loading", L"Загрузка...") :
             unavailable ? Tr("folders.unavailable", L"Папка недоступна") :
             inside ? Tr("folders.no_files", L"Нет подпапок или музыкальных файлов") : Tr("folders.empty", L"Нет добавленных папок");
-        DrawFluentText(dc, client, text, hListboxFont, g_fluent.subtle, DT_CENTER);
+        DrawFluentText(dc, client, text, hListboxFont, unavailable ? g_fluent.warning : g_fluent.subtle, DT_CENTER);
         return;
     }
-    const auto* activePath = g_localInProgress ? g_localQueue.Current() : nullptr;
+    const int selectedRow = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+    const bool trackSelected = inside && selectedRow >= 0 &&
+        static_cast<size_t>(selectedRow) < g_localRows.size() && !g_localRows[selectedRow].isFolder;
+    const auto* activePath = g_localInProgress && !trackSelected ? g_localQueue.Current() : nullptr;
     for (int i = (std::max)(0, ListView_GetTopIndex(list)); i < ListView_GetItemCount(list); ++i) {
         RECT row{};
         if (!ListView_GetItemRect(list, i, &row, LVIR_BOUNDS) || row.top >= damage.bottom) break;
@@ -3873,10 +4390,12 @@ static void PaintFluentFolders(HWND list, HDC dc, const RECT& client, const RECT
         const UINT state = ListView_GetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED);
         const auto* entry = inside ? &g_localRows[i] : nullptr;
         const auto* track = entry && !entry->isFolder ? entry : nullptr;
-        const auto highlight = track && activePath && *activePath == track->path ? FluentListRowState::Accented :
-            (state & LVIS_SELECTED) ? FluentListRowState::Selected : FluentListRowState::Normal;
+        const bool selected = (state & LVIS_SELECTED) != 0;
+        const bool playing = track && activePath && *activePath == track->path;
+        const auto highlight = track && (selected || playing) ? FluentListRowState::Accented :
+            selected ? FluentListRowState::Selected : FluentListRowState::Normal;
         DrawFluentListRow(dc, list, row, highlight, (state & LVIS_FOCUSED) != 0, (i & 1) != 0);
-        const int size = FluentPx(kFluentStationThumbnail);
+        const int size = FluentPx(inside ? kFluentStationThumbnail : kFluentCatalogTileSize);
         const int middle = (row.top + row.bottom) / 2;
         const int left = row.left + FluentPx(9);
         const RECT art = { left, middle - size / 2, left + size, middle - size / 2 + size };
@@ -3916,9 +4435,26 @@ static void PaintFluentFolders(HWND list, HDC dc, const RECT& client, const RECT
             if (name.empty()) name = path;
             const bool unavailable = std::any_of(g_unavailableLocalFolders.begin(), g_unavailableLocalFolders.end(),
                 [&](const auto& missing) { return SameLocalPath(missing, path); });
-            if (unavailable) name += L" \u00B7 " + TrString("folders.unavailable", L"Папка недоступна");
-            DrawFluentText(dc, { textLeft, middle - lineHeight, textRight, middle },
-                name.c_str(), g_hFluentListHeadingFont, g_fluent.ink);
+            RECT nameRect{ textLeft, middle - lineHeight, textRight, middle };
+            if (unavailable) {
+                const auto status = L"\u00B7 " + TrString("folders.unavailable", L"Папка недоступна");
+                const auto font = g_hFluentListHeadingFont ? g_hFluentListHeadingFont : GetStockObject(DEFAULT_GUI_FONT);
+                const auto previous = SelectObject(dc, font);
+                SIZE nameSize{}, statusSize{};
+                GetTextExtentPoint32W(dc, name.c_str(), static_cast<int>(name.size()), &nameSize);
+                GetTextExtentPoint32W(dc, status.c_str(), static_cast<int>(status.size()), &statusSize);
+                SelectObject(dc, previous);
+
+                const LONG gap = FluentPx(4);
+                const LONG statusWidth = (std::min)(statusSize.cx + 1,
+                    (std::max)(0L, nameRect.right - nameRect.left - gap - FluentPx(16)));
+                if (statusWidth > 0) {
+                    nameRect.right = (std::min)(nameRect.left + nameSize.cx + 1, nameRect.right - gap - statusWidth);
+                    DrawFluentText(dc, { nameRect.right + gap, nameRect.top, textRight, nameRect.bottom },
+                        status.c_str(), g_hFluentListHeadingFont, g_fluent.warning);
+                }
+            }
+            DrawFluentText(dc, nameRect, name.c_str(), g_hFluentListHeadingFont, g_fluent.ink);
             DrawFluentText(dc, { textLeft, middle, textRight, middle + lineHeight },
                 path.c_str(), g_hFluentStationNameFont, g_fluent.subtle);
         }
@@ -5343,6 +5879,7 @@ INT_PTR CALLBACK SettingsDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
         SendDlgItemMessageW(hDlg, IDC_CHECK_STEREO_WIDTH, BM_SETCHECK, g_enableStereoWidth ? BST_CHECKED : BST_UNCHECKED, 0);
         SendDlgItemMessageW(hDlg, IDC_CHECK_SPEECH_INTELLIGIBILITY_COMPRESSOR, BM_SETCHECK, g_enableSpeechIntelligibilityCompressor ? BST_CHECKED : BST_UNCHECKED, 0);
         SendDlgItemMessageW(hDlg, IDC_CHECK_LUFS_GAIN_NORMALIZER, BM_SETCHECK, g_enableLufsGainNormalizer ? BST_CHECKED : BST_UNCHECKED, 0);
+        CheckDlgButton(hDlg, IDC_CHECK_LOCAL_PREGAIN, g_enableLocalPreGain ? BST_CHECKED : BST_UNCHECKED);
         SendDlgItemMessageW(hDlg, IDC_CHECK_EXCITER, BM_SETCHECK, g_enableExciter ? BST_CHECKED : BST_UNCHECKED, 0);
         SendDlgItemMessageW(hDlg, IDC_CHECK_DEEP_BASS, BM_SETCHECK, g_enableDeepBass ? BST_CHECKED : BST_UNCHECKED, 0);
         SendDlgItemMessageW(hDlg, IDC_CHECK_LIMITER_GAIN_RIDER, BM_SETCHECK, g_enableLimiterGainRider ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -5436,6 +5973,21 @@ INT_PTR CALLBACK SettingsDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
                 }
             }
             return (INT_PTR)TRUE;
+
+        case IDC_CHECK_LOCAL_PREGAIN:
+            if (notif == BN_CLICKED) {
+                g_enableLocalPreGain = IsDlgButtonChecked(hDlg, IDC_CHECK_LOCAL_PREGAIN) == BST_CHECKED;
+                std::vector<std::wstring> files;
+                if (g_enableLocalPreGain) {
+                    for (const auto& row : g_localRows) {
+                        if (!row.isFolder) files.push_back(row.path);
+                    }
+                }
+                else PrioritizeLocalLoudness({});
+                RequestLocalLoudnessScan(std::move(files));
+                UpdateLocalLoudnessPriority(g_hMainWnd);
+            }
+            return TRUE;
 
         case IDC_CHECK_EXCITER:
             if (notif == BN_CLICKED)
@@ -5695,6 +6247,14 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
 
         g_fluentDpi = GetDpiForWindow(hDlg);
         if (!g_fluentDpi) g_fluentDpi = 96;
+        SHSTOCKICONINFO folderIcon{};
+        folderIcon.cbSize = sizeof(folderIcon);
+        if (SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_SMALLICON, &folderIcon))) {
+            g_hFluentFolderIcon = folderIcon.hIcon;
+        }
+        const int iconSize = FluentPx(16);
+        g_hFluentPlaylistIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
+            MAKEINTRESOURCEW(IDI_PLAYLIST), IMAGE_ICON, iconSize, iconSize, LR_DEFAULTCOLOR));
         RECT frame = {};
         AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(hDlg, GWL_STYLE)), FALSE,
             static_cast<DWORD>(GetWindowLongPtrW(hDlg, GWL_EXSTYLE)), g_fluentDpi);
@@ -5728,7 +6288,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         g_hFluentListHeadingFont = CreateFluentFont(listFontSize, FW_SEMIBOLD);
         g_hFluentHistoryTimeFont = CreateFluentFont(MulDiv(FluentLargePx(12), 4, 5));
         g_hFluentStationNameFont = CreateFluentFont(FluentPx(12));
-        g_hFluentVolumeFont = CreateFluentFont(FluentPx(13));
+        g_hFluentVolumeFont = CreateFluentFont(FluentPx(12), FW_SEMIBOLD);
         g_hFluentSmallFont = CreateFluentFont(FluentLargePx(12));
         g_hCompactTextFont = CreateFluentFont(FluentPx(14));
         if (const HWND tabs = GetDlgItem(hDlg, IDC_MAIN_LIST_TABS)) {
@@ -5811,6 +6371,9 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         HWND hListView = GetDlgItem(hDlg, IDC_LIST_URL);
         SendMessageW(hListView, WM_SETFONT, reinterpret_cast<WPARAM>(hListboxFont), FALSE);
         g_hPlaylistRowHeightImageList = ImageList_Create(1, FluentPx(kFluentStationRowHeight) - 1, ILC_COLOR32, 1, 1);
+        g_hCatalogRowHeightImageList = ImageList_Create(1, FluentPx(kFluentCatalogRowHeight) - 1, ILC_COLOR32, 1, 1);
+        const auto catalogRowHeightImages = g_hCatalogRowHeightImageList ?
+            g_hCatalogRowHeightImageList : g_hPlaylistRowHeightImageList;
         if (g_hPlaylistRowHeightImageList) {
             ListView_SetImageList(hListView, g_hPlaylistRowHeightImageList, LVSIL_SMALL);
         }
@@ -5827,14 +6390,15 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             reinterpret_cast<WPARAM>(g_hFluentListHeadingFont), FALSE);
         SendDlgItemMessageW(hDlg, IDC_PLAYLIST_LABEL, WM_SETFONT,
             reinterpret_cast<WPARAM>(g_hFluentListHeadingFont), FALSE);
-        ListView_SetImageList(folders, g_hPlaylistRowHeightImageList, LVSIL_SMALL);
+        ListView_SetImageList(folders, catalogRowHeightImages, LVSIL_SMALL);
         ListView_SetExtendedListViewStyle(folders, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
         ListView_InsertColumn(folders, 0, &column);
         ListView_SetItemCount(folders, static_cast<int>(g_localFolders.size()));
         SetWindowSubclass(folders, FluentBufferedListProc, 0, 2);
+        SetWindowSubclass(GetDlgItem(hDlg, IDC_LOCAL_SEEK), LocalSeekProc, 0, 0);
         const HWND catalog = GetDlgItem(hDlg, IDC_PLAYLIST_LIST);
         SendMessageW(catalog, WM_SETFONT, reinterpret_cast<WPARAM>(hListboxFont), FALSE);
-        ListView_SetImageList(catalog, g_hPlaylistRowHeightImageList, LVSIL_SMALL);
+        ListView_SetImageList(catalog, catalogRowHeightImages, LVSIL_SMALL);
         ListView_SetExtendedListViewStyle(catalog, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
         ListView_InsertColumn(catalog, 0, &column);
         ListView_SetItemCount(catalog, static_cast<int>(g_stationPlaylistPaths.size()));
@@ -6034,7 +6598,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
         }
         if (hwndCtl == GetDlgItem(hDlg, IDC_FOLDER_LABEL) || hwndCtl == GetDlgItem(hDlg, IDC_PLAYLIST_LABEL)) {
             SetTextColor(hdc, g_fluent.ink);
-            return reinterpret_cast<INT_PTR>(g_hFluentPaper);
+            return reinterpret_cast<INT_PTR>(g_hFluentBrowseToolbar);
         }
 
         break;
@@ -6044,6 +6608,12 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
     {
         if (wParam == IDT_COMPACT_TITLE_SCROLL) {
             CompactModeAdvanceTitleScroll(hDlg);
+            return TRUE;
+        }
+        if (wParam == kMissingLocalTrackTimer) {
+            KillTimer(hDlg, kMissingLocalTrackTimer);
+            g_missingLocalTrackName.clear();
+            InvalidateNowPlayingBar(hDlg, false);
             return TRUE;
         }
 
@@ -6187,46 +6757,43 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             if (update.revision != g_localFolderRevision || g_openLocalFolder.empty()) continue;
             if (update.kind == LocalLibraryUpdate::Kind::Scan) {
                 g_localFolderLoading = false;
+                const bool refreshing = std::exchange(g_localFolderRefreshing, false);
                 const bool restoring = g_localFolderRestore == LocalFolderRestore::Loading;
                 g_localFolderRestore = LocalFolderRestore::Done;
                 if (!update.accessible && restoring) {
                     SetLocalFolderView(hDlg, {});
                     continue;
                 }
-                if (update.accessible && update.path.size() <= kLocalMaxPathChars) {
-                    g_lastLocalFolder = update.path;
+                if (update.accessible) {
+                    if (update.path.size() <= kLocalMaxPathChars) g_lastLocalFolder = update.path;
+                    g_localQueue.RefreshFromScan(update.path, update.files);
                 }
+                RequestLocalLoudnessScan(update.accessible && g_enableLocalPreGain ? update.files : std::vector<std::wstring>{});
                 auto& unavailable = g_unavailableLocalFolders;
                 unavailable.erase(std::remove_if(unavailable.begin(), unavailable.end(),
                     [&](const auto& path) { return SameLocalPath(path, update.path); }), unavailable.end());
                 if (!update.accessible) unavailable.push_back(update.path);
-                g_localRows.reserve(update.folders.size() + update.files.size());
-                g_localRowByPath.reserve(update.files.size());
-                int subfolderToSelect = -1;
-                for (auto& path : update.folders) {
-                    if (!g_localSubfolderToSelect.empty() && SameLocalPath(path, g_localSubfolderToSelect)) {
-                        subfolderToSelect = static_cast<int>(g_localRows.size());
-                    }
-                    auto name = std::filesystem::path(path).filename().wstring();
-                    g_localRows.push_back({ std::move(path), std::move(name), true });
-                }
-                g_localSubfolderToSelect.clear();
-                for (auto& path : update.files) {
-                    g_localRowByPath.emplace(path, g_localRows.size());
-                    auto stem = std::filesystem::path(path).stem().wstring();
-                    g_localRows.push_back({ std::move(path), std::move(stem) });
-                }
-                ListView_SetItemCount(list, static_cast<int>(g_localRows.size()));
-                if (subfolderToSelect >= 0) SelectLocalBrowseRow(list, subfolderToSelect);
-                InvalidateRect(list, nullptr, FALSE);
+                ApplyLocalFolderScan(list, update, refreshing);
+                UpdateLocalLoudnessPriority(hDlg);
             }
             else if (const auto row = g_localRowByPath.find(update.path); row != g_localRowByPath.end()) {
                 if (g_localRows[row->second].probed) continue;
                 StoreLocalTrackRowInfo(list, row->second, std::move(update.info));
             }
         }
+        SyncLocalSeek(hDlg);
         return TRUE;
     }
+    case WM_APP_LOCAL_WAVEFORM:
+        if (wParam) {
+            g_localSeek.syncPending = false;
+            SyncLocalSeek(hDlg);
+            UpdateLocalLoudnessPriority(hDlg);
+        }
+        else if (TakeLocalWaveform(g_localSeek.waveform)) {
+            SyncLocalSeek(hDlg);
+        }
+        return TRUE;
     case WM_APP_LOCAL_PLAYBACK:
     {
         using Kind = LocalPlaybackUpdate::Kind;
@@ -6237,6 +6804,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
                 g_localNowPlaying = std::move(update.info);
                 g_localTrackInfoReady = true;
                 g_nowPlayingStatus.clear();
+                SyncLocalSeek(hDlg);
                 // Draw the new caption and cover together, with no placeholder between images.
                 InvalidateNowPlayingBar(hDlg, false);
                 const bool hasArtwork = !g_localNowPlaying.artwork.empty();
@@ -6256,23 +6824,40 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
                     }
                 }
             }
-            else if (update.kind == Kind::Position) {
-                g_localElapsedSeconds = update.seconds;
-                InvalidateNowPlayingBar(hDlg);
+            else if (update.kind == Kind::PreGain) {
+                if (g_localPreGainDb != update.preGainDb) {
+                    g_localPreGainDb = update.preGainDb;
+                    InvalidateNowPlayingBar(hDlg, false);
+                }
             }
-            else if (g_localAutoAdvance && g_localQueue.CanStep(1) &&
-                (update.kind == Kind::End || (update.kind == Kind::FileError && g_localAdvanceOnError))) {
-                StepLocalTrack(hDlg, 1, true);
+            else if (update.kind == Kind::Position) {
+                g_localPositionMs = update.positionMs;
+                const int seconds = static_cast<int>(update.positionMs / 1000);
+                if (g_localElapsedSeconds != seconds) {
+                    g_localElapsedSeconds = seconds;
+                    InvalidateNowPlayingBar(hDlg, false);
+                }
+                const HWND seek = GetDlgItem(hDlg, IDC_LOCAL_SEEK);
+                if (IsWindowVisible(seek)) InvalidateRect(seek, nullptr, FALSE);
             }
             else {
+                if (update.kind == Kind::FileMissing) {
+                    if (const auto* path = g_localQueue.Current()) ReportMissingLocalTrack(hDlg, *path);
+                }
+                if (g_localAutoAdvance &&
+                    (update.kind == Kind::End || (g_localAdvanceOnError &&
+                        (update.kind == Kind::FileMissing || update.kind == Kind::FileError))) &&
+                    StepLocalTrack(hDlg, 1, true)) continue;
                 g_localInProgress = g_localAutoAdvance = false;
                 QueuePlaybackRequest({});
                 g_nowPlayingStatus = update.kind == Kind::OutputError ?
                     TrString("status.audio_output_init_error", L"Ошибка аудиовывода") :
-                    update.kind == Kind::FileError ? TrString("folders.file_error", L"Не удалось воспроизвести файл") :
+                    (update.kind == Kind::FileError || update.kind == Kind::SeekError) ?
+                    TrString("folders.file_error", L"Не удалось воспроизвести файл") :
                     TrString("status.stopped", L"Остановлено");
                 UpdatePlayPauseButtonIcon(hDlg);
                 InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
+                SyncLocalSeek(hDlg);
                 InvalidateNowPlayingBar(hDlg);
             }
         }
@@ -6543,6 +7128,7 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
                 QueuePlaybackRequest({});
                 UpdatePlayPauseButtonIcon(hDlg);
                 InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
+                SyncLocalSeek(hDlg);
                 InvalidateNowPlayingBar(hDlg);
             }
             else if (running.load()) {
@@ -6557,11 +7143,11 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
                 if (!g_openLocalFolder.empty()) {
                     const int row = ListView_GetNextItem(GetDlgItem(hDlg, IDC_FOLDER_LIST), -1, LVNI_SELECTED);
                     if (row >= 0) StartLocalRow(hDlg, row);
-                    else StartQueuedLocalTrack(hDlg, false);
+                    else ResumeQueuedLocalTrack(hDlg);
                 }
             }
             else if (g_localMode) {
-                StartQueuedLocalTrack(hDlg, false);
+                ResumeQueuedLocalTrack(hDlg);
             }
             else {
                 if (!g_activeRadio.url.empty() && (g_openStationPlaylist.empty() || CompactModeIsActive() ||
@@ -6634,7 +7220,10 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             SetFocus(GetDlgItem(hDlg, IDC_FOLDER_LIST));
             return TRUE;
         case IDC_FOLDER_REFRESH:
-            if (!g_openLocalFolder.empty()) SetLocalFolderView(hDlg, g_openLocalFolder);
+            if (!g_openLocalFolder.empty() && !g_localFolderLoading) {
+                g_localFolderRefreshing = true;
+                RequestLocalFolderScan(hDlg, ++g_localFolderRevision, g_openLocalFolder);
+            }
             return TRUE;
         case ID_LIST_URL_ADD_STATION:
         {
@@ -7004,6 +7593,20 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             return TRUE;
         }
         if (lpnm->idFrom == IDC_FOLDER_LIST) {
+            if (lpnm->code == LVN_ITEMCHANGED || lpnm->code == LVN_ODSTATECHANGED) {
+                const DWORD previous = lpnm->code == LVN_ITEMCHANGED ?
+                    reinterpret_cast<const NMLISTVIEW*>(lParam)->uOldState :
+                    reinterpret_cast<const NMLVODSTATECHANGE*>(lParam)->uOldState;
+                const DWORD next = lpnm->code == LVN_ITEMCHANGED ?
+                    reinterpret_cast<const NMLISTVIEW*>(lParam)->uNewState :
+                    reinterpret_cast<const NMLVODSTATECHANGE*>(lParam)->uNewState;
+                if ((previous ^ next) & LVIS_SELECTED) {
+                    if (g_localInProgress) InvalidateLocalTrackRow(hDlg, g_localQueue.Current());
+                    if (!g_localSeek.syncPending) {
+                        g_localSeek.syncPending = PostMessageW(hDlg, WM_APP_LOCAL_WAVEFORM, 1, 0) != FALSE;
+                    }
+                }
+            }
             if (lpnm->code == NM_DBLCLK) {
                 ActivateLocalRow(hDlg, reinterpret_cast<NMITEMACTIVATE*>(lParam)->iItem);
                 return TRUE;
@@ -7195,10 +7798,20 @@ INT_PTR CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             ImageList_Destroy(g_hPlaylistRowHeightImageList);
             g_hPlaylistRowHeightImageList = nullptr;
         }
-        for (HBRUSH brush : { g_hbrBlack, g_hFluentPaper }) {
+        if (g_hCatalogRowHeightImageList) {
+            ImageList_Destroy(g_hCatalogRowHeightImageList);
+            g_hCatalogRowHeightImageList = nullptr;
+        }
+        for (HBRUSH brush : { g_hbrBlack, g_hFluentPaper, g_hFluentBrowseToolbar }) {
             if (brush) DeleteObject(brush);
         }
         g_hFluentPaper = nullptr;
+        g_hFluentBrowseToolbar = nullptr;
+        for (HICON icon : { g_hFluentFolderIcon, g_hFluentPlaylistIcon }) {
+            if (icon) DestroyIcon(icon);
+        }
+        g_hFluentFolderIcon = nullptr;
+        g_hFluentPlaylistIcon = nullptr;
         g_hVolumeButton = nullptr;
 
         StopMetadataTimer();
@@ -7544,10 +8157,15 @@ static unsigned long QueuePlaybackRequest(PlaybackRequest request)
                 }
 
                 pending = std::move(g_controlVector.back());
+                g_controlVector.pop_back();
+                for (const auto& discarded : g_controlVector) {
+                    if (discarded.localCoverDialog)
+                        PostMessageW(discarded.localCoverDialog, WM_APP_LOCAL_COVER_STOPPED, discarded.generation, -1);
+                }
                 g_controlVector.clear();
             }
 
-            StopLocalPlaybackWorker(pending.kind == PlaybackRequestKind::Local);
+            const auto stopped = StopLocalPlaybackWorker(pending.kind == PlaybackRequestKind::Local);
             if (pending.kind == PlaybackRequestKind::Radio) {
                 PlaybackControlFunction(std::move(pending.url), pending.generation);
             }
@@ -7556,7 +8174,14 @@ static unsigned long QueuePlaybackRequest(PlaybackRequest request)
                 std::lock_guard commandLock(ControlVectorMutex);
                 if (pending.kind == PlaybackRequestKind::Local &&
                     pending.generation == g_playbackGeneration.load()) {
-                    StartLocalPlaybackWorker(g_hMainWnd, std::move(pending.path), pending.generation);
+                    StartLocalPlaybackWorker(g_hMainWnd, std::move(pending.path), pending.generation,
+                        pending.startMs, pending.retainTrackInfo, std::move(pending.preGain));
+                }
+                if (pending.localCoverDialog) {
+                    const auto position = stopped.generation == pending.stopTargetGeneration
+                        ? stopped.positionMs : pending.startMs;
+                    PostMessageW(pending.localCoverDialog, WM_APP_LOCAL_COVER_STOPPED, pending.generation,
+                        pending.generation == g_playbackGeneration.load() ? static_cast<LPARAM>(position) : -1);
                 }
             }
         }

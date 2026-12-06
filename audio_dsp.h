@@ -2,6 +2,10 @@
 
 #include <cstddef>
 
+inline constexpr float kLoudnessTargetLufs = -9.0f;
+inline constexpr float kLoudnessMinGainDb = -12.0f;
+inline constexpr float kLoudnessMaxGainDb = 8.0f;
+
 struct FinalLimiterActivity {
     int softLimitedSamples = 0;
     int overLimitSamples = 0;

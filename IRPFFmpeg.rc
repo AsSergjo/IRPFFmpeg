@@ -28,6 +28,7 @@ LANGUAGE LANG_RUSSIAN, SUBLANG_DEFAULT
 // Icon with lowest ID value placed first to ensure application icon
 // remains consistent on all systems.
 IDI_IRPFFMPEG           ICON                    "app.ico"
+IDI_PLAYLIST            ICON                    "playlist.ico"
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -36,8 +37,8 @@ IDI_IRPFFMPEG           ICON                    "app.ico"
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,0,0,1
- PRODUCTVERSION 2,0,0,1
+ FILEVERSION 2,1,0,0
+ PRODUCTVERSION 2,1,0,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x3L
@@ -54,11 +55,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "IRPFFmpeg"
             VALUE "FileDescription", "IRPFFmpeg internet radio player"
-            VALUE "FileVersion", "2.0.0.1"
+            VALUE "FileVersion", "2.1.0.0"
             VALUE "InternalName", "IRPFFmpeg"
             VALUE "OriginalFilename", "IRPFFmpeg.exe"
             VALUE "ProductName", "IRPFFmpeg"
-            VALUE "ProductVersion", "2.0.0.1"
+            VALUE "ProductVersion", "2.1.0.0"
             VALUE "LegalCopyright", "Copyright (c) 2026"
         END
     END
@@ -131,11 +132,11 @@ END
 
 IDD_ABOUTBOX DIALOGEX 0, 0, 190, 78
 STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | WS_POPUP | WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU
-CAPTION "IRPffmpeg v2.0.0.1"
+CAPTION "IRPffmpeg v2.1.0.0"
 FONT 8, "MS Shell Dlg", 0, 0, 0x1
 BEGIN
     ICON            IDI_IRPFFMPEG,IDC_STATIC,14,14,21,20
-    LTEXT           "IRPffmpeg v2.0.0.1",IDC_STATIC,42,14,130,8,SS_NOPREFIX
+    LTEXT           "IRPffmpeg v2.1.0.0",IDC_STATIC,42,14,130,8,SS_NOPREFIX
     LTEXT           "(c) 2026",IDC_STATIC,42,26,114,8
     CONTROL         "<a href=""https://github.com/AsSergjo/IRPFFmpeg"">GitHub repository</a>",IDC_ABOUT_GITHUB,
                     "SysLink",WS_TABSTOP,42,38,120,12
@@ -144,7 +145,7 @@ END
 
 IDD_MAIN_DIALOG DIALOGEX 0, 0, 693, 313
 STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | WS_MINIMIZEBOX | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
-CAPTION "IRPffmpeg v2.0.0.1"
+CAPTION "IRPffmpeg v2.1.0.0"
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     CONTROL         "",IDC_STATIC_IMG,"Static",SS_OWNERDRAW | SS_NOTIFY | WS_CLIPSIBLINGS,4,4,331,305
@@ -154,6 +155,7 @@ BEGIN
     CONTROL         "",IDC_STATIC_NOW_PLAYING_BAR,"Static",SS_OWNERDRAW,338,183,351,16
     CONTROL         "",IDC_LIST2,"ListBox",LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP,338,199,351,81
     CONTROL         "",IDC_FOLDER_LIST,"SysListView32",NOT WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | LVS_SHAREIMAGELISTS | WS_TABSTOP,338,122,351,81
+    CONTROL         "",IDC_LOCAL_SEEK,"Static",NOT WS_VISIBLE | WS_DISABLED | WS_TABSTOP | SS_NOTIFY,338,203,351,24
     CONTROL         "",IDC_FOLDER_ADD,"Button",NOT WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,338,102,20,20
     CONTROL         "",IDC_FOLDER_BACK,"Button",NOT WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,338,102,20,20
     CONTROL         "",IDC_FOLDER_REFRESH,"Button",NOT WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,669,102,20,20
@@ -163,26 +165,26 @@ BEGIN
     CONTROL         "",IDC_PLAYLIST_BACK,"Button",NOT WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,338,102,20,20
     CONTROL         "",IDC_PLAYLIST_REFRESH,"Button",NOT WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,669,102,20,20
     CONTROL         "",IDC_PLAYLIST_LABEL,"Static",NOT WS_VISIBLE | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,359,102,308,20
+    CONTROL         "",IDC_ST_SETTING,"Button",BS_OWNERDRAW | WS_TABSTOP,633,285,36,24
+    CONTROL         "",IDC_BUTTON_EQ,"Button",BS_OWNERDRAW | WS_TABSTOP,593,285,36,24
     CONTROL         "",IDC_BUTTON_VOLUME,"msctls_trackbar32",TBS_HORZ | TBS_NOTICKS | WS_TABSTOP,359,282,30,30
     CONTROL         "",IDC_BUTTON_REV,"Button",BS_OWNERDRAW | WS_TABSTOP,433,285,36,24
     CONTROL         "",IDC_BUTTON_PP,"Button",BS_OWNERDRAW | WS_TABSTOP,473,285,36,24
     CONTROL         "",IDC_BUTTON_FORV,"Button",BS_OWNERDRAW | WS_TABSTOP,513,285,36,24
     CONTROL         "",IDC_BUTTON_PREVIOUS_STATION,"Button",BS_OWNERDRAW | WS_TABSTOP,553,285,36,24
     CONTROL         "",IDC_BUTTON_REC,"Button",BS_OWNERDRAW | WS_TABSTOP,393,285,36,24
-    CONTROL         "",IDC_BUTTON_EQ,"Button",BS_OWNERDRAW | WS_TABSTOP,593,285,36,24
-    CONTROL         "",IDC_ST_SETTING,"Button",BS_OWNERDRAW | WS_TABSTOP,633,285,36,24
 END
 
-IDD_DIALOG_SETTING DIALOGEX 0, 0, 255, 276
+IDD_DIALOG_SETTING DIALOGEX 0, 0, 255, 289
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 FONT 10, "Segoe UI", 400, 0, 0x1
 BEGIN
     CTEXT           "Настройки",IDC_SETTINGWND_TITLE,7,0,241,15
-    DEFPUSHBUTTON   "OK",IDOK,99,252,50,14
+    DEFPUSHBUTTON   "OK",IDOK,99,265,50,14
     GROUPBOX        " Режимы записи ",IDC_GROUP_RECORDING,7,15,241,28
     CONTROL         " MP3, LAME, 320 kbit/sec",IDC_CHECK_MP3,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,28,96,10
     CONTROL         " FLAC, s16, ~1000 kbit/sec",IDC_CHECK_FLAC,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,133,28,96,10
-    GROUPBOX        " Эффекты воспроизведения ",IDC_GROUP_EFFECTS,7,46,241,91
+    GROUPBOX        " Эффекты воспроизведения ",IDC_GROUP_EFFECTS,7,46,241,104
     CONTROL         " Расширение Стерео",IDC_CHECK_STEREO_WIDTH,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,59,116,10
     EDITTEXT        IDC_EDIT_STEREO_WIDTH,168,60,26,12,ES_CENTER | ES_AUTOHSCROLL | ES_NUMBER | NOT WS_BORDER
     LTEXT           "%",IDC_STATIC,198,60,8,8
@@ -192,21 +194,23 @@ BEGIN
                     "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,94,210,10
     CONTROL         " LUFS-нормализация станций",IDC_CHECK_LUFS_GAIN_NORMALIZER,
                     "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,107,210,10
-    CONTROL         " GainRider / Контроль Пиков",IDC_CHECK_LIMITER_GAIN_RIDER,
+    CONTROL         " Local track pre-gain",IDC_CHECK_LOCAL_PREGAIN,
                     "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,120,210,10
-    GROUPBOX        " Настройки программы ",IDC_GROUP_PROGRAM,7,140,241,109
+    CONTROL         " GainRider / Контроль Пиков",IDC_CHECK_LIMITER_GAIN_RIDER,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,133,210,10
+    GROUPBOX        " Настройки программы ",IDC_GROUP_PROGRAM,7,153,241,109
     CONTROL         " При минимизации отправлять в трей",IDC_CHECK_MINIMIZE_TO_TRAY,
-                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,152,210,10
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,165,210,10
     CONTROL         " В трее и компактном режиме показывать обложку",IDC_CHECK_SHOW_TRACK_TOAST,
-                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,165,225,10
-    CONTROL         " Компактный режим поверх всех окон",IDC_CHECK_COMPACT_ALWAYS_ON_TOP,
                     "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,178,225,10
-    CONTROL         " Без спектрограммы в компактном режиме",IDC_CHECK_COMPACT_WITHOUT_SPECTRUM,
+    CONTROL         " Компактный режим поверх всех окон",IDC_CHECK_COMPACT_ALWAYS_ON_TOP,
                     "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,191,225,10
-    LTEXT           "Вид спектра:",IDC_STATIC_SPECTRUM_STYLE,20,210,64,10
-    COMBOBOX        IDC_COMBO_SPECTRUM_STYLE,86,207,142,45,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "Язык:",IDC_STATIC_LANGUAGE,20,229,64,10
-    COMBOBOX        IDC_COMBO_LANGUAGE,86,226,142,45,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         " Без спектрограммы в компактном режиме",IDC_CHECK_COMPACT_WITHOUT_SPECTRUM,
+                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,204,225,10
+    LTEXT           "Вид спектра:",IDC_STATIC_SPECTRUM_STYLE,20,223,64,10
+    COMBOBOX        IDC_COMBO_SPECTRUM_STYLE,86,220,142,45,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Язык:",IDC_STATIC_LANGUAGE,20,242,64,10
+    COMBOBOX        IDC_COMBO_LANGUAGE,86,239,142,45,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 END
 
 
@@ -245,7 +249,7 @@ BEGIN
         RIGHTMARGIN, 248
         VERTGUIDE, 21
         TOPMARGIN, 7
-        BOTTOMMARGIN, 238
+        BOTTOMMARGIN, 279
     END
 END
 #endif    // APSTUDIO_INVOKED
@@ -284,7 +288,7 @@ END
 
 STRINGTABLE
 BEGIN
-    IDS_APP_TITLE           "IRPffmpeg v2.0.0.1"
+    IDS_APP_TITLE           "IRPffmpeg v2.1.0.0"
     IDC_IRPFFMPEG           "IRPFFMPEG"
 END
 

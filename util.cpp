@@ -468,6 +468,7 @@ static constexpr char kStationTracksMagic[] = "STRK001";
 static constexpr char kLocalFoldersMagic[] = "FLDR001";
 static constexpr char kLastLocalFolderMagic[] = "LLOC001";
 static constexpr char kStationPlaylistCatalogMagic[] = "M3UC001";
+static constexpr char kLocalPreGainMagic[] = "LRGN001"; // Keep the existing local normalization preference.
 static constexpr size_t kStationTrackMaxChars = 1024;
 static constexpr uint32_t kMaxSavedPlaylistStations = 32768;
 static constexpr int kLegacyParametricEqBandCount = 5;
@@ -629,6 +630,9 @@ void savePlaylistToDat(const std::wstring& filename, const std::vector<PlaylistI
     ofs.write(kLastLocalFolderMagic, sizeof(kLastLocalFolderMagic));
     write_wstring(ofs, g_lastLocalFolder);
     WriteStationPlaylistCatalog(ofs, catalog);
+    ofs.write(kLocalPreGainMagic, sizeof(kLocalPreGainMagic));
+    const uint8_t localPreGain = g_enableLocalPreGain;
+    ofs.write(reinterpret_cast<const char*>(&localPreGain), sizeof(localPreGain));
 }
 
 bool loadPlaylistFromDat(const std::wstring& filename, std::vector<PlaylistItem>& playlist, int& selectedIndex,
@@ -665,6 +669,9 @@ bool loadPlaylistFromDat(const std::wstring& filename, std::vector<PlaylistItem>
         selectedIndex = -1; // set to invalid if read fails
         return false;
     }
+
+    // Older settings without a pre-gain block retain their original playback behavior.
+    g_enableLocalPreGain = false;
 
 	//equlizer settings can be loaded here
 	float vol = 60.0f;
@@ -962,6 +969,13 @@ bool loadPlaylistFromDat(const std::wstring& filename, std::vector<PlaylistItem>
             g_lastLocalFolder = std::filesystem::path(path).lexically_normal().make_preferred().wstring();
         }
         ReadStationPlaylistCatalog(ifs, catalog);
+        char preGainMagic[sizeof(kLocalPreGainMagic)] = {};
+        uint8_t enabled = 0;
+        if (catalog.configured && ifs.read(preGainMagic, sizeof(preGainMagic)) &&
+            memcmp(preGainMagic, kLocalPreGainMagic, sizeof(preGainMagic)) == 0 &&
+            ifs.read(reinterpret_cast<char*>(&enabled), sizeof(enabled)) && enabled == 1) {
+            g_enableLocalPreGain = true;
+        }
     }
 
     return true;
