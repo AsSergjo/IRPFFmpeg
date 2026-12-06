@@ -16,49 +16,24 @@ Normal mode with a radio station playing: cover art, spectrum, playback controls
 
 ## Local music
 
-The **Folders** tab lets you browse music folders and subfolders, then play the files in the selected folder in order. The player displays embedded artwork and track tags. For MP3 and FLAC files without artwork, you can preview and embed an image without re-encoding the audio.
+The **Folders** tab lets you browse music folders and subfolders, then play the files in the selected folder in order. The waveform below the list lets you seek to any point in a local track. For MP3 and FLAC files, you can preview an image and add or replace the front cover without re-encoding the audio. The optional **Local track pre-gain** setting measures loudness in the background and applies the adjustment when the track starts, without changing the audio file.
 
-![Browsing local music folders in IRPFFmpeg](docs/assets/local-folders.png)
+![Local track playing with waveform seeking and PG shown in the status bar](docs/assets/local-folders.png)
 
 ## Screenshots
 
-<details>
-<summary>M3U playlists and radio track history</summary>
-
-![M3U playlist catalog](docs/assets/playlist-catalog.png)
-
-![Radio track history](docs/assets/track-history.png)
-
-</details>
-
-<details>
-<summary>Compact mode with and without the spectrum</summary>
+Compact mode with and without the spectrum:
 
 ![IRPFFmpeg compact mode with spectrum](docs/assets/compact_mode.png)
 
 ![IRPFFmpeg compact mode without spectrum](docs/assets/compact_mode_without_spektr.png)
 
-</details>
-
-<details>
-<summary>Settings, equalizer and artwork editor</summary>
-
-![IRPFFmpeg parametric equalizer](docs/assets/equalizer_window.png)
-
-Parametric equalizer: six bands with independent Gain/Q controls and a live graph of the resulting frequency response.
-
-![IRPFFmpeg settings window](docs/assets/window_programm_setting.png)
-
-![Preview before embedding artwork in a local track](docs/assets/add-artwork.png)
-
-</details>
-
 ## Features
 
 - play internet radio streams by URL;
 - browse and edit multiple M3U station playlists without interrupting playback;
-- play local music from folders and subfolders, with automatic playback of the next track;
-- preview and embed artwork in MP3 and FLAC files;
+- play local music from folders and subfolders, with waveform seeking and automatic playback of the next track;
+- preview, add or replace front cover artwork in MP3 and FLAC files;
 - add, delete, rename, save and switch stations from the interface;
 - show ICY/stream metadata and technical stream status;
 - keep user-defined station names unchanged when stream metadata is updated;
@@ -67,7 +42,7 @@ Parametric equalizer: six bands with independent Gain/Q controls and a live grap
 - record the current broadcast to `Rec`;
 - export recordings to MP3 320 kbit/sec or FLAC;
 - write metadata and cover art to recordings when available;
-- adjust volume with the slider and tune a six-band parametric equalizer with a live frequency-response graph;
+- adjust volume with the volume dial and tune a six-band parametric equalizer with a live frequency-response graph;
 - Stereo Width, Exciter, DeepBass, Speech Intelligibility Compressor, Station LUFS Normalizer, GainRider and final limiter;
 - minimize to the system tray;
 - compact mode with spectrum visualization, elapsed playback time, current track text, previous-station button and restore-to-normal button;
@@ -81,7 +56,7 @@ Parametric equalizer: six bands with independent Gain/Q controls and a live grap
 ## Quick Start
 
 1. Download [the archive with the required libraries](https://github.com/AsSergjo/IRPFFmpeg/releases/download/v1.0.3/IRPFFmpeg-support-win-x64.zip) unless you already have the `heap_dll` folder.
-2. From [GitHub Releases](https://github.com/AsSergjo/IRPFFmpeg/releases), download the project archive, named `IRPFFmpeg-v2.0.0.1-project-win-x64.zip` for version 2.0.0.1. Extract both archives into the same folder.
+2. From [GitHub Releases](https://github.com/AsSergjo/IRPFFmpeg/releases), download `IRPFFmpeg-v2.1.0.0-project-win-x64.zip`. Extract both archives into the same folder.
 3. Run `Start_IRPFFmpeg.exe`. Launching `IRPFFmpeg.exe` directly bypasses the launcher that sets up the DLL search path.
 
 For an update, close the player and extract only the project archive over the existing installation. Keep your `app.dat` and `playlist.m3u`: back them up first and skip replacing them. Reuse the existing `heap_dll`.
@@ -89,10 +64,12 @@ For an update, close the player and extract only the project archive over the ex
 ### How to use
 
 1. **Listen to radio.** Open **Stations**, click `playlist.m3u`, then double-click a station. To connect another `.m3u`, go back to the playlist catalog and click **+**. To add one URL, right-click the station list inside a playlist and select **Add station**.
-2. **Play music from your disk.** Open **Folders**, click **+**, choose a music folder and double-click it to open it. Double-click a track to play it. The next file in that folder starts automatically when the track ends.
-3. **Add artwork to a local track.** Right-click an MP3 or FLAC without artwork and select **Add artwork…**. Preview the image and click **Embed in file**.
-4. **Adjust audio or record.** Use the volume slider and the equalizer button below the cover. To record a radio stream, choose MP3 or FLAC in **Settings**, then click the round record button. Click it again to stop; files are saved in `Rec`.
+2. **Play music from your disk.** Open **Folders**, click **+**, choose a music folder and double-click it to open it. Double-click a track to play it, or select it and click the waveform below the list to start at that point. During local playback, the waveform seeks within the current track. The next file in that folder starts automatically when the track ends.
+3. **Add or replace artwork in a local track.** Right-click an MP3 or FLAC and select **Add or replace artwork…**. Preview the image and click **Embed in file**. If the track is playing, playback resumes from the same point after saving.
+4. **Adjust audio or record.** Use the volume dial and the equalizer button below the cover. To record a radio stream, choose MP3 or FLAC in **Settings**, then click the round record button. Click it again to stop; files are saved in `Rec`.
 5. **Switch to compact mode.** Double-click the cover. For a single-line window, enable **Compact mode without spectrum** in **Settings**. Double-click the track line or click the restore button to return to the normal window.
+
+**Local track pre-gain** is enabled by default on new installations and can be turned off in **Settings**. When the measurement is ready at track start, the adjustment is shown as `PG` in the status bar.
 
 Open **History** to see previous radio tracks. Change the interface language in **Settings → Language**. For more detail, see the [user guide (Russian)](docs/USER_GUIDE.md).
 
