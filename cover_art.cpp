@@ -1469,6 +1469,24 @@ static void SaveStationThumbnail(const std::filesystem::path& path, const std::v
     EnforceCoverCacheLimitLocked();
 }
 
+void ApplyThumbnailCornerMask(std::vector<uint32_t>& pixels, int size)
+{
+    if (size <= 0 || pixels.size() != static_cast<size_t>(size) * size) return;
+    const int radius = (std::min)(9, size / 2);
+    for (int y = 0; y < radius; ++y) {
+        for (int x = 0; x < radius; ++x) {
+            const float opacity = std::clamp(radius + 0.5f -
+                std::hypot(radius - x - 0.5f, radius - y - 0.5f), 0.0f, 1.0f);
+            for (int row : { y, size - 1 - y }) {
+                for (int column : { x, size - 1 - x }) {
+                    auto& pixel = pixels[static_cast<size_t>(row) * size + column];
+                    pixel = (pixel & 0x00FFFFFFu) | (static_cast<uint32_t>((pixel >> 24) * opacity + 0.5f) << 24);
+                }
+            }
+        }
+    }
+}
+
 static std::vector<uint32_t> MakeStationThumbnail(const std::filesystem::path& path, bool logo)
 {
     std::error_code ec;
@@ -1499,18 +1517,7 @@ static std::vector<uint32_t> MakeStationThumbnail(const std::filesystem::path& p
             logo ? width : side, logo ? height : side, Gdiplus::UnitPixel, &attributes) != Gdiplus::Ok) return {};
     }
 
-    constexpr int r = 9;
-    for (int y = 0; y < r; ++y) {
-        for (int x = 0; x < r; ++x) {
-            const float opacity = std::clamp(r + 0.5f - std::hypot(r - x - 0.5f, r - y - 0.5f), 0.0f, 1.0f);
-            for (int row : { y, size - 1 - y }) {
-                for (int column : { x, size - 1 - x }) {
-                    auto& pixel = pixels[static_cast<size_t>(row) * size + column];
-                    pixel = (pixel & 0x00FFFFFFu) | (static_cast<uint32_t>((pixel >> 24) * opacity + 0.5f) << 24);
-                }
-            }
-        }
-    }
+    ApplyThumbnailCornerMask(pixels, size);
     return pixels;
 }
 

@@ -24,6 +24,7 @@ extern bool g_enableLocalPreGain;
 
 struct LocalTrackInfo {
     std::wstring title, artist, album;
+    std::wstring fileType;
     int durationSeconds = 0;
     std::vector<uint8_t> artwork;
     std::vector<uint32_t> thumbnail;
@@ -31,7 +32,7 @@ struct LocalTrackInfo {
 };
 
 struct LocalLibraryUpdate {
-    enum class Kind { Scan, Track };
+    enum class Kind { Scan, Track, RestoredTrack };
     Kind kind = Kind::Scan;
     unsigned revision = 0;
     std::wstring path;
@@ -39,14 +40,17 @@ struct LocalLibraryUpdate {
     std::vector<std::wstring> folders;
     std::vector<std::wstring> files;
     LocalTrackInfo info;
+    bool completeScan = false;
 };
 
 bool SameLocalPath(const std::wstring& first, const std::wstring& second);
 bool IsLocalTrackMissing(const std::wstring& path);
 void RequestLocalFolderScan(HWND window, unsigned revision, const std::wstring& folder,
-    const std::wstring& restoreRoot = {});
+    const std::wstring& restoreRoot = {}, const std::wstring& restoreTrack = {});
 void RequestLocalTrackInfo(HWND window, unsigned revision, std::vector<std::wstring> files);
-void RequestLocalLoudnessScan(std::vector<std::wstring> files);
+void StartLocalLoudnessCache();
+void SetLocalLoudnessEnabled(bool enabled);
+void RequestLocalLoudnessScan(const std::wstring& directory, std::vector<std::wstring> files);
 void PrioritizeLocalLoudness(std::vector<std::wstring> files);
 void RemoveLocalLoudnessTrack(const std::wstring& path);
 std::vector<LocalLibraryUpdate> TakeLocalLibraryUpdates();
@@ -116,7 +120,9 @@ struct LocalTrackPreGain {
 };
 
 struct LocalPlaybackUpdate {
-    enum class Kind { Ready, Position, PreGain, End, FileMissing, FileError, OutputError, SeekError };
+    enum class Kind {
+        Ready, Position, PreGain, OutputReconnecting, OutputRecovered, End, FileMissing, FileError, OutputError, SeekError
+    };
     Kind kind;
     unsigned long generation;
     LocalTrackInfo info;

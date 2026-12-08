@@ -8,12 +8,14 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <dwmapi.h>
 #include <gdiplus.h>
 #include <string>
 #include <vector>
 #include <windowsx.h>
 
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 const float g_parametricEqFrequenciesHz[kParametricEqBandCount] = {
     30.0f, 200.0f, 2000.0f, 5000.0f, 10000.0f, 16000.0f
@@ -62,6 +64,13 @@ HWND g_hEqWindow = nullptr;
 ULONG_PTR g_gdiplusToken = 0;
 HICON g_hEqGlyphIconSmall = nullptr;
 HICON g_hEqGlyphIconLarge = nullptr;
+COLORREF g_eqGlyphColor = CLR_INVALID;
+EqWindowPalette g_eqPalette = {};
+
+Gdiplus::Color EqColor(COLORREF color)
+{
+    return Gdiplus::Color(GetRValue(color), GetGValue(color), GetBValue(color));
+}
 
 struct EqKnobState {
     int band = 0;
@@ -245,7 +254,7 @@ HICON CreateEqualizerGlyphIcon(int size)
     graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-    DrawUiIcon(graphics, { 0, 0, size, size }, L'\uE9E9', size * 0.76f, RGB(24, 74, 124));
+    DrawUiIcon(graphics, { 0, 0, size, size }, L'\uE9E9', size * 0.76f, g_eqPalette.ink);
     graphics.Flush(Gdiplus::FlushIntentionFlush);
 
     HICON icon = nullptr;
@@ -253,13 +262,31 @@ HICON CreateEqualizerGlyphIcon(int size)
     return icon;
 }
 
-HICON GetEqualizerGlyphIcon(int size)
+void ApplyEqWindowChrome(HWND hwnd)
 {
-    HICON& icon = size <= 16 ? g_hEqGlyphIconSmall : g_hEqGlyphIconLarge;
-    if (!icon) {
-        icon = CreateEqualizerGlyphIcon(size <= 16 ? 16 : 32);
+    const BOOL darkCaption = g_eqPalette.darkCaption;
+    const COLORREF caption = g_eqPalette.highContrast ? DWMWA_COLOR_DEFAULT : g_eqPalette.paper;
+    const COLORREF captionText = g_eqPalette.highContrast ? DWMWA_COLOR_DEFAULT : g_eqPalette.ink;
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkCaption, sizeof(darkCaption));
+    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+    DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &captionText, sizeof(captionText));
+
+    if (g_eqGlyphColor == g_eqPalette.ink) return;
+    HICON smallIcon = CreateEqualizerGlyphIcon(16);
+    HICON largeIcon = CreateEqualizerGlyphIcon(32);
+    if (smallIcon && largeIcon) {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(largeIcon));
+        if (g_hEqGlyphIconSmall) DestroyIcon(g_hEqGlyphIconSmall);
+        if (g_hEqGlyphIconLarge) DestroyIcon(g_hEqGlyphIconLarge);
+        g_hEqGlyphIconSmall = smallIcon;
+        g_hEqGlyphIconLarge = largeIcon;
+        g_eqGlyphColor = g_eqPalette.ink;
     }
-    return icon;
+    else {
+        if (smallIcon) DestroyIcon(smallIcon);
+        if (largeIcon) DestroyIcon(largeIcon);
+    }
 }
 
 double EvaluatePeakingEqMagnitude(double frequencyHz, double centerHz, double q, double gainDb)
@@ -349,14 +376,14 @@ void PaintResponseGraph(HWND hwnd, HDC hdc)
         frame.Width - 54.0f,
         frame.Height - 36.0f);
 
-    Gdiplus::SolidBrush panelBrush(Gdiplus::Color(255, 250, 252, 255));
-    Gdiplus::Pen borderPen(Gdiplus::Color(255, 210, 219, 231), 1.0f);
+    Gdiplus::SolidBrush panelBrush(EqColor(g_eqPalette.panel));
+    Gdiplus::Pen borderPen(EqColor(g_eqPalette.line), 1.0f);
     graphics.FillRectangle(&panelBrush, frame);
     graphics.DrawRectangle(&borderPen, frame);
 
     Gdiplus::FontFamily fontFamily(L"Segoe UI");
     Gdiplus::Font tickFont(&fontFamily, 10.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::SolidBrush tickBrush(Gdiplus::Color(255, 91, 105, 122));
+    Gdiplus::SolidBrush tickBrush(EqColor(g_eqPalette.subtle));
     Gdiplus::StringFormat yFormat;
     yFormat.SetAlignment(Gdiplus::StringAlignmentFar);
     yFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -371,14 +398,12 @@ void PaintResponseGraph(HWND hwnd, HDC hdc)
     xRightFormat.SetLineAlignment(Gdiplus::StringAlignmentNear);
 
     const double dbTicks[] = { -18.0, -9.0, 0.0, 9.0, 18.0 };
+    Gdiplus::Pen gridPen(EqColor(g_eqPalette.line), 1.0f);
+    Gdiplus::Pen axisPen(EqColor(g_eqPalette.axis), 1.4f);
     for (double tickDb : dbTicks) {
         const float y = ResponseDbToY(tickDb, plotRect);
-        Gdiplus::Pen gridPen(
-            std::fabs(tickDb) < 0.05
-                ? Gdiplus::Color(255, 169, 181, 197)
-                : Gdiplus::Color(255, 226, 232, 240),
-            std::fabs(tickDb) < 0.05 ? 1.4f : 1.0f);
-        graphics.DrawLine(&gridPen, plotRect.X, y, plotRect.X + plotRect.Width, y);
+        graphics.DrawLine(tickDb == 0.0 ? &axisPen : &gridPen,
+            plotRect.X, y, plotRect.X + plotRect.Width, y);
 
         std::wstring label = FormatDbTick(tickDb);
         Gdiplus::RectF labelRect(frame.X + 2.0f, y - 8.0f, 34.0f, 16.0f);
@@ -390,7 +415,6 @@ void PaintResponseGraph(HWND hwnd, HDC hdc)
 
     for (double frequencyHz : frequencyGrid) {
         const float x = ResponseFrequencyToX(frequencyHz, plotRect);
-        Gdiplus::Pen gridPen(Gdiplus::Color(255, 230, 235, 242), 1.0f);
         graphics.DrawLine(&gridPen, x, plotRect.Y, x, plotRect.Y + plotRect.Height);
     }
 
@@ -410,7 +434,7 @@ void PaintResponseGraph(HWND hwnd, HDC hdc)
         graphics.DrawString(label.c_str(), -1, &tickFont, labelRect, labelFormat, &tickBrush);
     }
 
-    Gdiplus::Pen plotBorderPen(Gdiplus::Color(255, 194, 205, 219), 1.0f);
+    Gdiplus::Pen plotBorderPen(EqColor(g_eqPalette.axis), 1.0f);
     graphics.DrawRectangle(&plotBorderPen, plotRect);
 
     std::vector<Gdiplus::PointF> responsePoints;
@@ -428,11 +452,7 @@ void PaintResponseGraph(HWND hwnd, HDC hdc)
     }
 
     if (responsePoints.size() >= 2) {
-        Gdiplus::Pen shadowPen(Gdiplus::Color(70, 32, 58, 83), 3.4f);
-        shadowPen.SetLineJoin(Gdiplus::LineJoinRound);
-        graphics.DrawLines(&shadowPen, responsePoints.data(), static_cast<INT>(responsePoints.size()));
-
-        Gdiplus::Pen responsePen(Gdiplus::Color(255, 43, 151, 216), 2.2f);
+        Gdiplus::Pen responsePen(EqColor(g_eqPalette.accent), 2.2f);
         responsePen.SetLineJoin(Gdiplus::LineJoinRound);
         graphics.DrawLines(&responsePen, responsePoints.data(), static_cast<INT>(responsePoints.size()));
     }
@@ -443,7 +463,7 @@ void PaintWindowBackground(HWND hwnd, HDC hdc)
     RECT rc = {};
     GetClientRect(hwnd, &rc);
 
-    HBRUSH background = CreateSolidBrush(RGB(244, 247, 251));
+    HBRUSH background = CreateSolidBrush(g_eqPalette.paper);
     FillRect(hdc, &rc, background);
     DeleteObject(background);
 
@@ -454,7 +474,7 @@ void PaintWindowBackground(HWND hwnd, HDC hdc)
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
     HFONT oldFont = labelFont ? (HFONT)SelectObject(hdc, labelFont) : nullptr;
-    SetTextColor(hdc, RGB(72, 86, 104));
+    SetTextColor(hdc, g_eqPalette.ink);
 
     for (int band = 0; band < kParametricEqBandCount; ++band) {
         RECT columnRect = GetBandColumnRect(hwnd, band);
@@ -547,7 +567,7 @@ void DrawKnob(HWND hwnd, HDC hdc, const EqKnobState& state, bool hot)
     Gdiplus::Graphics graphics(hdc);
     graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
-    Gdiplus::SolidBrush back(Gdiplus::Color(255, 244, 247, 251));
+    Gdiplus::SolidBrush back(EqColor(g_eqPalette.paper));
     graphics.FillRectangle(&back, 0, 0, width, height);
 
     const float margin = state.controlsQ ? 5.0f : 6.0f;
@@ -556,43 +576,23 @@ void DrawKnob(HWND hwnd, HDC hdc, const EqKnobState& state, bool hot)
     const float top = (height - diameter) / 2.0f;
     Gdiplus::RectF knobRect(left, top, diameter, diameter);
 
-    Gdiplus::SolidBrush shadow1(Gdiplus::Color(42, 55, 76, 105));
-    Gdiplus::SolidBrush shadow2(Gdiplus::Color(25, 255, 255, 255));
-    Gdiplus::RectF shadowRect1 = knobRect;
-    shadowRect1.Offset(1.4f, 2.0f);
-    graphics.FillEllipse(&shadow1, shadowRect1);
-    Gdiplus::RectF shadowRect2 = knobRect;
-    shadowRect2.Offset(-1.0f, -1.0f);
-    graphics.FillEllipse(&shadow2, shadowRect2);
-
-    Gdiplus::LinearGradientBrush faceBrush(
-        knobRect,
-        Gdiplus::Color(255, 252, 254, 255),
-        Gdiplus::Color(255, 222, 229, 238),
-        Gdiplus::LinearGradientModeForwardDiagonal);
+    Gdiplus::SolidBrush faceBrush(EqColor(hot ? g_eqPalette.selected : g_eqPalette.panel));
     graphics.FillEllipse(&faceBrush, knobRect);
 
-    Gdiplus::Pen outline(Gdiplus::Color(255, 171, 184, 201), 1.0f);
+    const COLORREF outlineColor = hot || g_eqPalette.highContrast ? g_eqPalette.accent : g_eqPalette.axis;
+    Gdiplus::Pen outline(EqColor(outlineColor), 1.0f);
     graphics.DrawEllipse(&outline, knobRect);
 
     const float ringInset = state.controlsQ ? 6.5f : 8.0f;
     Gdiplus::RectF ringRect = knobRect;
     ringRect.Inflate(-ringInset, -ringInset);
 
-    Gdiplus::Pen baseRing(Gdiplus::Color(255, 207, 216, 227), state.controlsQ ? 3.4f : 4.8f);
+    Gdiplus::Pen baseRing(EqColor(g_eqPalette.track), state.controlsQ ? 3.4f : 4.8f);
     baseRing.SetStartCap(Gdiplus::LineCapRound);
     baseRing.SetEndCap(Gdiplus::LineCapRound);
     graphics.DrawArc(&baseRing, ringRect, 135.0f, 270.0f);
 
-    Gdiplus::Color accent = state.controlsQ
-        ? Gdiplus::Color(255, 126, 164, 212)
-        : Gdiplus::Color(255, 79, 178, 224);
-    if (hot) {
-        accent = state.controlsQ
-            ? Gdiplus::Color(255, 104, 146, 202)
-            : Gdiplus::Color(255, 49, 156, 216);
-    }
-
+    const auto accent = EqColor(g_eqPalette.accent);
     Gdiplus::Pen activeRing(accent, state.controlsQ ? 3.4f : 4.8f);
     activeRing.SetStartCap(Gdiplus::LineCapRound);
     activeRing.SetEndCap(Gdiplus::LineCapRound);
@@ -614,7 +614,7 @@ void DrawKnob(HWND hwnd, HDC hdc, const EqKnobState& state, bool hot)
         markerSize);
 
     if (GetFocus() == hwnd) {
-        Gdiplus::Pen focusPen(Gdiplus::Color(180, 76, 132, 190), 1.2f);
+        Gdiplus::Pen focusPen(accent, 1.2f);
         focusPen.SetDashStyle(Gdiplus::DashStyleDash);
         Gdiplus::RectF focusRect = knobRect;
         focusRect.Inflate(2.0f, 2.0f);
@@ -657,7 +657,7 @@ void PaintKnobBuffered(HWND hwnd, HDC targetDc, const EqKnobState& state, bool h
     }
 
     HGDIOBJ oldBitmap = SelectObject(bufferDc, bufferBitmap);
-    HBRUSH background = CreateSolidBrush(RGB(244, 247, 251));
+    HBRUSH background = CreateSolidBrush(g_eqPalette.paper);
     RECT fillRect = { 0, 0, width, height };
     FillRect(bufferDc, &fillRect, background);
     DeleteObject(background);
@@ -726,6 +726,12 @@ void RegisterEqClasses(HINSTANCE instance)
             case WM_DESTROY:
                 if (g_hEqWindow == hwnd) {
                     g_hEqWindow = nullptr;
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, 0);
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, 0);
+                    if (g_hEqGlyphIconSmall) DestroyIcon(g_hEqGlyphIconSmall);
+                    if (g_hEqGlyphIconLarge) DestroyIcon(g_hEqGlyphIconLarge);
+                    g_hEqGlyphIconSmall = g_hEqGlyphIconLarge = nullptr;
+                    g_eqGlyphColor = CLR_INVALID;
                 }
                 return 0;
             default:
@@ -735,7 +741,6 @@ void RegisterEqClasses(HINSTANCE instance)
             };
         wc.lpszClassName = kEqWindowClass;
         wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.hIcon = GetEqualizerGlyphIcon(32);
         RegisterClassW(&wc);
     }
 
@@ -880,6 +885,15 @@ void StoreParametricEqBand(int band, float gainDb, float q)
     SyncLegacyEqValues(band, gainDb);
 }
 
+void SetParametricEqPalette(const EqWindowPalette& palette)
+{
+    g_eqPalette = palette;
+    if (g_hEqWindow) {
+        ApplyEqWindowChrome(g_hEqWindow);
+        RedrawWindow(g_hEqWindow, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+    }
+}
+
 void ShowParametricEqWindow(HWND owner)
 {
     HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -888,7 +902,7 @@ void ShowParametricEqWindow(HWND owner)
     if (g_hEqWindow && IsWindow(g_hEqWindow)) {
         ShowWindow(g_hEqWindow, SW_SHOWNORMAL);
         SetForegroundWindow(g_hEqWindow);
-        InvalidateRect(g_hEqWindow, nullptr, TRUE);
+        InvalidateRect(g_hEqWindow, nullptr, FALSE);
         return;
     }
 
@@ -918,8 +932,7 @@ void ShowParametricEqWindow(HWND owner)
         nullptr);
 
     if (g_hEqWindow) {
-        SendMessageW(g_hEqWindow, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(GetEqualizerGlyphIcon(32)));
-        SendMessageW(g_hEqWindow, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(GetEqualizerGlyphIcon(16)));
+        ApplyEqWindowChrome(g_hEqWindow);
         ShowWindow(g_hEqWindow, SW_SHOWNORMAL);
         UpdateWindow(g_hEqWindow);
     }

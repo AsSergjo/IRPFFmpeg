@@ -12,15 +12,19 @@ The project is a lightweight C++17 Win32 application: no Electron, no browser sh
 
 ![IRPFFmpeg normal mode](docs/assets/normal_mode.png)
 
-Normal mode with a radio station playing: cover art, spectrum, playback controls and the station list.
+Normal mode with a radio station playing: the live spectrum is below the cover, with the station list and playback controls on the right.
 
 ## Local music
 
-The **Folders** tab lets you browse music folders and subfolders, then play the files in the selected folder in order. The waveform below the list lets you seek to any point in a local track. For MP3 and FLAC files, you can preview an image and add or replace the front cover without re-encoding the audio. The optional **Local track pre-gain** setting measures loudness in the background and applies the adjustment when the track starts, without changing the audio file.
+The **Folders** tab lets you browse music folders and subfolders, then play the files in the selected folder in order. The waveform below the list lets you seek to any point in a local track. For MP3 and FLAC files, you can preview an image and add or replace the front cover without re-encoding the audio. The optional **Local track pre-gain** setting measures loudness in the background and applies the adjustment when the track starts. Ready adjustments are saved between sessions and reused for unchanged files.
 
 ![Local track playing with waveform seeking and PG shown in the status bar](docs/assets/local-folders.png)
 
 ## Screenshots
+
+Normal mode with the Windows dark theme:
+
+![IRPFFmpeg normal mode in the Windows dark theme](docs/assets/normal_dark_mode.png)
 
 Compact mode with and without the spectrum:
 
@@ -56,7 +60,7 @@ Compact mode with and without the spectrum:
 ## Quick Start
 
 1. Download [the archive with the required libraries](https://github.com/AsSergjo/IRPFFmpeg/releases/download/v1.0.3/IRPFFmpeg-support-win-x64.zip) unless you already have the `heap_dll` folder.
-2. From [GitHub Releases](https://github.com/AsSergjo/IRPFFmpeg/releases), download `IRPFFmpeg-v2.1.0.0-project-win-x64.zip`. Extract both archives into the same folder.
+2. From [GitHub Releases](https://github.com/AsSergjo/IRPFFmpeg/releases), download `IRPFFmpeg-v2.2.0.0-project-win-x64.zip`. Extract both archives into the same folder.
 3. Run `Start_IRPFFmpeg.exe`. Launching `IRPFFmpeg.exe` directly bypasses the launcher that sets up the DLL search path.
 
 For an update, close the player and extract only the project archive over the existing installation. Keep your `app.dat` and `playlist.m3u`: back them up first and skip replacing them. Reuse the existing `heap_dll`.
@@ -66,10 +70,12 @@ For an update, close the player and extract only the project archive over the ex
 1. **Listen to radio.** Open **Stations**, click `playlist.m3u`, then double-click a station. To connect another `.m3u`, go back to the playlist catalog and click **+**. To add one URL, right-click the station list inside a playlist and select **Add station**.
 2. **Play music from your disk.** Open **Folders**, click **+**, choose a music folder and double-click it to open it. Double-click a track to play it, or select it and click the waveform below the list to start at that point. During local playback, the waveform seeks within the current track. The next file in that folder starts automatically when the track ends.
 3. **Add or replace artwork in a local track.** Right-click an MP3 or FLAC and select **Add or replace artwork…**. Preview the image and click **Embed in file**. If the track is playing, playback resumes from the same point after saving.
-4. **Adjust audio or record.** Use the volume dial and the equalizer button below the cover. To record a radio stream, choose MP3 or FLAC in **Settings**, then click the round record button. Click it again to stop; files are saved in `Rec`.
+4. **Adjust audio or record.** Use the volume dial and the equalizer button below the lists on the right. To record a radio stream, choose MP3 or FLAC in **Settings**, then click the round record button. Click it again to stop; files are saved in `Rec`.
 5. **Switch to compact mode.** Double-click the cover. For a single-line window, enable **Compact mode without spectrum** in **Settings**. Double-click the track line or click the restore button to return to the normal window.
 
 **Local track pre-gain** is enabled by default on new installations and can be turned off in **Settings**. When the measurement is ready at track start, the adjustment is shown as `PG` in the status bar.
+
+On restart the player restores the last tab and selected station or local file without starting playback.
 
 Open **History** to see previous radio tracks. Change the interface language in **Settings → Language**. For more detail, see the [user guide (Russian)](docs/USER_GUIDE.md).
 

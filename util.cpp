@@ -469,6 +469,7 @@ static constexpr char kLocalFoldersMagic[] = "FLDR001";
 static constexpr char kLastLocalFolderMagic[] = "LLOC001";
 static constexpr char kStationPlaylistCatalogMagic[] = "M3UC001";
 static constexpr char kLocalPreGainMagic[] = "LRGN001"; // Keep the existing local normalization preference.
+static constexpr char kMainBrowseStateMagic[] = "MBRV001";
 static constexpr size_t kStationTrackMaxChars = 1024;
 static constexpr uint32_t kMaxSavedPlaylistStations = 32768;
 static constexpr int kLegacyParametricEqBandCount = 5;
@@ -541,8 +542,47 @@ static void ReadStationPlaylistCatalog(std::ifstream& ifs, StationPlaylistCatalo
     catalog = std::move(saved);
 }
 
+static void WriteMainBrowseState(std::ofstream& ofs, const MainBrowseState& state)
+{
+    ofs.write(kMainBrowseStateMagic, sizeof(kMainBrowseStateMagic));
+    const auto tab = static_cast<uint8_t>(state.tab);
+    ofs.write(reinterpret_cast<const char*>(&tab), sizeof(tab));
+    for (const auto* path : { &state.stationPlaylist, &state.localFolder, &state.localTrack }) {
+        write_wstring(ofs, path->size() <= kLocalMaxPathChars ? *path : std::wstring{});
+    }
+}
+
+static std::optional<MainBrowseState> ReadMainBrowseState(std::ifstream& ifs)
+{
+    char magic[sizeof(kMainBrowseStateMagic)] = {};
+    uint8_t tab = 0;
+    if (!ifs.read(magic, sizeof(magic)) ||
+        memcmp(magic, kMainBrowseStateMagic, sizeof(magic)) != 0 ||
+        !ifs.read(reinterpret_cast<char*>(&tab), sizeof(tab)) ||
+        tab > static_cast<uint8_t>(MainListTab::Folders)) return std::nullopt;
+    MainBrowseState state;
+    state.tab = static_cast<MainListTab>(tab);
+    for (auto* path : { &state.stationPlaylist, &state.localFolder, &state.localTrack }) {
+        if (!read_wstring_limited(ifs, *path, kLocalMaxPathChars) ||
+            path->find(L'\0') != std::wstring::npos) return std::nullopt;
+    }
+    if (!state.localFolder.empty()) {
+        const auto folder = std::filesystem::path(state.localFolder).lexically_normal().make_preferred();
+        if (folder.is_absolute()) state.localFolder = folder.native();
+        else state.localFolder.clear();
+    }
+    if (!state.localTrack.empty()) {
+        const auto track = std::filesystem::path(state.localTrack).lexically_normal().make_preferred();
+        if (!state.localFolder.empty() && SameLocalPath(track.parent_path().native(), state.localFolder)) {
+            state.localTrack = track.native();
+        }
+        else state.localTrack.clear();
+    }
+    return state;
+}
+
 void savePlaylistToDat(const std::wstring& filename, const std::vector<PlaylistItem>& playlist, int selectedIndex,
-    const StationPlaylistCatalog& catalog) {
+    const StationPlaylistCatalog& catalog, const MainBrowseState& browseState) {
     std::ofstream ofs(filename, std::ios::binary);
     if (!ofs.is_open()) {
         return;
@@ -633,11 +673,13 @@ void savePlaylistToDat(const std::wstring& filename, const std::vector<PlaylistI
     ofs.write(kLocalPreGainMagic, sizeof(kLocalPreGainMagic));
     const uint8_t localPreGain = g_enableLocalPreGain;
     ofs.write(reinterpret_cast<const char*>(&localPreGain), sizeof(localPreGain));
+    WriteMainBrowseState(ofs, browseState);
 }
 
 bool loadPlaylistFromDat(const std::wstring& filename, std::vector<PlaylistItem>& playlist, int& selectedIndex,
-    StationPlaylistCatalog& catalog) {
+    StationPlaylistCatalog& catalog, std::optional<MainBrowseState>& browseState) {
     catalog = {};
+    browseState.reset();
     g_localFolders.clear();
     g_lastLocalFolder.clear();
     std::ifstream ifs(filename, std::ios::binary);
@@ -973,8 +1015,9 @@ bool loadPlaylistFromDat(const std::wstring& filename, std::vector<PlaylistItem>
         uint8_t enabled = 0;
         if (catalog.configured && ifs.read(preGainMagic, sizeof(preGainMagic)) &&
             memcmp(preGainMagic, kLocalPreGainMagic, sizeof(preGainMagic)) == 0 &&
-            ifs.read(reinterpret_cast<char*>(&enabled), sizeof(enabled)) && enabled == 1) {
-            g_enableLocalPreGain = true;
+            ifs.read(reinterpret_cast<char*>(&enabled), sizeof(enabled))) {
+            g_enableLocalPreGain = enabled == 1;
+            browseState = ReadMainBrowseState(ifs);
         }
     }
 
@@ -3927,7 +3970,14 @@ static void DrawFluentSpectrum(SDL_Renderer* renderer, const AVFrame& frame, int
 {
     // The ShowCQT luma plane already contains the frequency bars.
     constexpr int maxBars = 144;
-    const int barCount = (std::min)({ maxBars, frame.width, width / 2 });
+    const int barLimit = (std::min)(maxBars, frame.width);
+    if (barLimit <= 0) return;
+    const int pitch = (std::max)(2, (width + barLimit - 1) / barLimit);
+    const int barWidth = pitch * 2 / 3;
+    const int gap = pitch - barWidth;
+    // Keep pixel spacing uniform and center the unused width at the edges.
+    const int barCount = (std::min)(barLimit, (width + gap) / pitch);
+    const int startX = (width - barCount * pitch + gap) / 2;
     SDL_Rect bars[maxBars];
     int count = 0;
     for (int i = 0; i < barCount; ++i) {
@@ -3940,9 +3990,7 @@ static void DrawFluentSpectrum(SDL_Renderer* renderer, const AVFrame& frame, int
         }
         const int barHeight = (frame.height - top) * height / frame.height;
         if (barHeight == 0) continue;
-        const int x = i * width / barCount;
-        const int stride = (i + 1) * width / barCount - x;
-        bars[count++] = { x, height - barHeight, (std::max)(1, stride * 2 / 3), barHeight };
+        bars[count++] = { startX + i * pitch, height - barHeight, barWidth, barHeight };
     }
     SDL_SetRenderDrawColor(renderer, 12, 22, 24, 255);
     SDL_RenderClear(renderer);

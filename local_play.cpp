@@ -2,6 +2,7 @@
 #include "local_play.h"
 #include "IRPFFmpeg.h"
 #include "audio_dsp.h"
+#include "cover_art.h"
 #include "eq_window.h"
 #include "metadata_decode.h"
 
@@ -15,11 +16,19 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <system_error>
+#include <type_traits>
 #include <unordered_map>
+
+extern "C" {
+#include <libavutil/crc.h>
+}
 
 #pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "ole32.lib")
@@ -119,6 +128,7 @@ static void ScanFolder(LocalLibraryUpdate& result, const std::wstring& restoreRo
     fs::directory_iterator it(folder, error), end;
     if (error) return;
     result.accessible = true;
+    bool complete = true;
     constexpr const wchar_t* formats[] = { L".mp3", L".flac", L".wav", L".m4a",
         L".aac", L".ogg", L".opus" };
     for (; it != end && !error; it.increment(error)) {
@@ -126,7 +136,10 @@ static void ScanFolder(LocalLibraryUpdate& result, const std::wstring& restoreRo
         const auto& entry = *it;
         std::error_code statusError;
         const auto status = entry.status(statusError);
-        if (statusError) continue;
+        if (statusError) {
+            complete = false;
+            continue;
+        }
         if (fs::is_directory(status)) {
             // Directory junctions and symlinks can lead outside the added folder.
             const DWORD attributes = GetFileAttributesW(entry.path().c_str());
@@ -143,6 +156,7 @@ static void ScanFolder(LocalLibraryUpdate& result, const std::wstring& restoreRo
         }
     }
     if (token.load() != revision) return;
+    result.completeScan = complete && !error;
 
     const auto byName = LocalBrowseOrder(folder);
     std::sort(result.folders.begin(), result.folders.end(), byName);
@@ -229,8 +243,14 @@ struct InputFile {
     LocalTrackInfo Info(const std::wstring& path) const
     {
         LocalTrackInfo info;
+        const fs::path filename(path);
+        const auto extension = filename.extension().wstring();
+        if (extension.size() > 1) {
+            info.fileType = extension.substr(1);
+            CharUpperBuffW(info.fileType.data(), static_cast<DWORD>(info.fileType.size()));
+        }
         info.title = Tag("title");
-        if (info.title.empty()) info.title = fs::path(path).stem().wstring();
+        if (info.title.empty()) info.title = filename.stem().wstring();
         info.artist = Tag("artist");
         info.album = Tag("album");
         info.durationMs = DurationMs();
@@ -276,6 +296,7 @@ std::vector<uint32_t> MakeThumbnail(const std::vector<uint8_t>& artwork)
             static_cast<const uint8_t*>(target->pixels) + y * target->pitch,
             kLocalThumbnailSize * sizeof(uint32_t));
     }
+    ApplyThumbnailCornerMask(pixels, kLocalThumbnailSize);
     return pixels;
 }
 
@@ -701,6 +722,7 @@ struct LibraryRequest {
     std::wstring folder;
     std::vector<std::wstring> files;
     std::wstring restoreRoot;
+    std::wstring restoreTrack;
 };
 
 std::mutex libraryMutex;
@@ -735,27 +757,40 @@ void LibraryLoop()
             request = std::move(*pending);
             pending.reset();
         }
+        const auto probe = [&](const std::wstring& path, LocalLibraryUpdate::Kind kind) {
+            LocalLibraryUpdate result{ kind, request.revision };
+            result.path = path;
+            InputFile input;
+            AVIOInterruptCB interrupt{ [](void* opaque) -> int {
+                return scanToken.load() != static_cast<LibraryRequest*>(opaque)->token;
+            }, &request };
+            result.accessible = input.Open(path, interrupt, false);
+            if (result.accessible) {
+                result.info = input.Info(path);
+                result.info.thumbnail = MakeThumbnail(result.info.artwork);
+                if (kind != LocalLibraryUpdate::Kind::RestoredTrack) result.info.artwork = std::vector<uint8_t>{};
+            }
+            PostLibraryResult(request, std::move(result));
+        };
         if (scan) {
             LocalLibraryUpdate result{ LocalLibraryUpdate::Kind::Scan, request.revision };
             result.path = request.folder;
             ScanFolder(result, request.restoreRoot, scanToken, request.token);
+            std::wstring restoredPath;
+            if (result.accessible && !request.restoreTrack.empty()) {
+                const auto found = std::find_if(result.files.begin(), result.files.end(),
+                    [&](const auto& path) { return SameLocalPath(path, request.restoreTrack); });
+                if (found != result.files.end()) restoredPath = *found;
+            }
             PostLibraryResult(request, std::move(result));
+            if (!restoredPath.empty() && scanToken.load() == request.token) {
+                probe(restoredPath, LocalLibraryUpdate::Kind::RestoredTrack);
+            }
         }
         else {
             for (const auto& path : request.files) {
                 if (scanToken.load() != request.token) break;
-                LocalLibraryUpdate result{ LocalLibraryUpdate::Kind::Track, request.revision };
-                result.path = path;
-                InputFile input;
-                AVIOInterruptCB interrupt{ [](void* opaque) -> int {
-                    return scanToken.load() != static_cast<LibraryRequest*>(opaque)->token;
-                }, &request };
-                if (input.Open(path, interrupt, false)) {
-                    result.info = input.Info(path);
-                    result.info.thumbnail = MakeThumbnail(result.info.artwork);
-                    result.info.artwork = {};
-                }
-                PostLibraryResult(request, std::move(result));
+                probe(path, LocalLibraryUpdate::Kind::Track);
             }
         }
     }
@@ -792,6 +827,7 @@ struct AudioOutput {
     ComPtr<IAudioRenderClient> render;
     UINT32 capacity = 0;
     bool started = false;
+    HRESULT failure = S_OK;
 
     ~AudioOutput()
     {
@@ -802,15 +838,22 @@ struct AudioOutput {
         if (SUCCEEDED(com)) CoUninitialize();
     }
 
+    bool Check(HRESULT result)
+    {
+        if (SUCCEEDED(result)) return true;
+        failure = result;
+        return false;
+    }
+
     bool Open()
     {
-        if (FAILED(com)) return false;
+        if (!Check(com)) return false;
         ComPtr<IMMDeviceEnumerator> enumerator;
         ComPtr<IMMDevice> endpoint;
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+        if (!Check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                 IID_PPV_ARGS(enumerator.GetAddressOf()))) ||
-            FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, endpoint.GetAddressOf())) ||
-            FAILED(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+            !Check(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, endpoint.GetAddressOf())) ||
+            !Check(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                 reinterpret_cast<void**>(client.GetAddressOf())))) return false;
         WAVEFORMATEX format{};
         format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
@@ -819,11 +862,11 @@ struct AudioOutput {
         format.wBitsPerSample = sizeof(float) * 8;
         format.nBlockAlign = Channels * sizeof(float);
         format.nAvgBytesPerSec = Rate * format.nBlockAlign;
-        if (FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST |
+        if (!Check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST |
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 1000000, 0, &format, nullptr)) ||
-            FAILED(client->GetBufferSize(&capacity)) || !capacity ||
-            FAILED(client->GetService(IID_PPV_ARGS(render.GetAddressOf())))) return false;
+            !Check(client->GetBufferSize(&capacity)) || !capacity ||
+            !Check(client->GetService(IID_PPV_ARGS(render.GetAddressOf())))) return false;
         ResetRealtimeAudioDspState();
         ResetLimiterGainRider();
         if (g_hMainWnd && !localCancel.load()) {
@@ -848,7 +891,7 @@ struct AudioOutput {
     {
         while (frames > 0 && !localCancel.load()) {
             UINT32 padding = 0;
-            if (FAILED(client->GetCurrentPadding(&padding)) || padding > capacity) return false;
+            if (!Check(client->GetCurrentPadding(&padding)) || padding > capacity) return false;
             elapsed = av_rescale_rnd((std::max)(int64_t{}, submitted - padding), 1000, Rate, AV_ROUND_DOWN);
             const UINT32 count = (std::min)(capacity - padding, static_cast<UINT32>(frames));
             if (!count) {
@@ -856,11 +899,11 @@ struct AudioOutput {
                 continue;
             }
             BYTE* data = nullptr;
-            if (FAILED(render->GetBuffer(count, &data))) return false;
+            if (!Check(render->GetBuffer(count, &data))) return false;
             memcpy(data, audio, count * Channels * sizeof(float));
-            if (FAILED(render->ReleaseBuffer(count, 0))) return false;
+            if (!Check(render->ReleaseBuffer(count, 0))) return false;
             if (!started) {
-                if (FAILED(client->Start())) return false;
+                if (!Check(client->Start())) return false;
                 started = true;
             }
             ProcessAudioForShowCQT(audio, count, Rate, Channels);
@@ -876,7 +919,7 @@ struct AudioOutput {
     {
         while (!localCancel.load()) {
             UINT32 padding = 0;
-            if (FAILED(client->GetCurrentPadding(&padding))) return false;
+            if (!Check(client->GetCurrentPadding(&padding)) || padding > capacity) return false;
             report(av_rescale_rnd((std::max)(int64_t{}, submitted - padding), 1000, Rate, AV_ROUND_DOWN));
             if (!padding) return true;
             Sleep(3);
@@ -1141,23 +1184,283 @@ struct LocalPreGainResult {
     double gainDb;
 };
 
-// One entry per file in the open folder; no records survive a folder change.
-std::unordered_map<std::wstring, std::optional<LocalPreGainResult>> loudnessFileGains;
+struct LocalLoudnessFolder {
+    std::unordered_map<std::wstring, std::optional<LocalPreGainResult>> gains;
+    LoudnessJobs jobs;
+};
+
+struct LoudnessFolderOrder {
+    bool operator()(const std::wstring& left, const std::wstring& right) const {
+        return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    }
+};
+
+// Keep visited folders in memory; the queue contains only folders with unfinished scans.
+using LoudnessFolders = std::map<std::wstring, LocalLoudnessFolder, LoudnessFolderOrder>;
+LoudnessFolders loudnessFolders;
+std::deque<LocalLoudnessFolder*> loudnessPendingFolders;
 std::mutex loudnessMutex;
 std::condition_variable loudnessWake;
 std::atomic<uint64_t> loudnessRevision{ 0 };
-LoudnessJobs loudnessFolder, loudnessPriority;
+LoudnessJobs loudnessPriority;
 std::thread loudnessThread;
+bool loudnessEnabled = false;
 bool loudnessClosing = false;
+
+fs::path loudnessCachePath;
+std::atomic_bool loudnessCacheLoading{ false };
+bool loudnessCacheDirty = false;
+std::vector<std::wstring> loudnessCacheRemovals;
+struct LocalStampRebind {
+    std::wstring path;
+    LocalFileStamp before, after;
+};
+std::vector<LocalStampRebind> loudnessCacheRebinds;
+
+fs::path LocalLoudnessFolderKey(const fs::path& directory)
+{
+    auto key = directory.lexically_normal().make_preferred();
+    if (!key.has_filename() && key.has_relative_path()) key = key.parent_path();
+    return key;
+}
+
+constexpr char kLocalFcMagic[] = { 'I', 'R', 'P', 'L', 'F', 'C', 0x0D, 0x0A };
+constexpr uint32_t kLocalFcFormat = 1;
+// Bump this when the measurement pipeline changes, even if its target stays the same.
+constexpr uint32_t kLocalFcMeasurement = 1;
+constexpr std::array<uint32_t, 6> kLocalFcIdentity = { kLocalFcFormat, kLocalFcMeasurement,
+    static_cast<uint32_t>(static_cast<int>(kLoudnessTargetLufs * 100)),
+    static_cast<uint32_t>(static_cast<int>(kLoudnessMinGainDb * 10)),
+    static_cast<uint32_t>(static_cast<int>(kLoudnessMaxGainDb * 10)), AudioOutput::Rate };
+constexpr size_t kLocalFcHeaderSize = sizeof(kLocalFcMagic) + (kLocalFcIdentity.size() + 2) * sizeof(uint32_t);
+constexpr size_t kLocalFcMaxBytes = 16 * 1024 * 1024;
+constexpr uint32_t kLocalFcMaxFolders = 4096;
+constexpr uint32_t kLocalFcMaxTracks = 200000;
+constexpr size_t kLocalFcMinTrackBytes = sizeof(uint32_t) + 1 + 3 * sizeof(uint64_t) + sizeof(uint16_t);
+constexpr size_t kLocalFcMaxPathBytes = kLocalMaxPathChars * 3;
+
+template<typename UInt>
+void StoreLocalFcNumber(std::vector<uint8_t>& data, size_t offset, UInt value)
+{
+    static_assert(std::is_unsigned_v<UInt>);
+    for (size_t i = 0; i < sizeof(UInt); ++i) data[offset + i] = static_cast<uint8_t>(value >> (8 * i));
+}
+
+template<typename UInt>
+void AppendLocalFcNumber(std::vector<uint8_t>& data, UInt value)
+{
+    const auto offset = data.size();
+    data.resize(offset + sizeof(UInt));
+    StoreLocalFcNumber(data, offset, value);
+}
+
+struct LocalFcReader {
+    const std::vector<uint8_t>& data;
+    size_t offset = sizeof(kLocalFcMagic);
+
+    size_t Remaining() const { return data.size() - offset; }
+
+    template<typename UInt>
+    bool Read(UInt& result)
+    {
+        static_assert(std::is_unsigned_v<UInt>);
+        if (Remaining() < sizeof(UInt)) return false;
+        uint64_t value = 0;
+        for (size_t i = 0; i < sizeof(UInt); ++i) value |= static_cast<uint64_t>(data[offset++]) << (8 * i);
+        result = static_cast<UInt>(value);
+        return true;
+    }
+
+    bool Path(std::wstring& result)
+    {
+        uint32_t size = 0;
+        if (!Read(size) || !size || size > kLocalFcMaxPathBytes || size > Remaining()) return false;
+        const auto* bytes = reinterpret_cast<const char*>(data.data() + offset);
+        if (memchr(bytes, 0, size)) return false;
+        const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, size, nullptr, 0);
+        if (chars <= 0 || static_cast<size_t>(chars) > kLocalMaxPathChars) return false;
+        result.resize(chars);
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, size, result.data(), chars) != chars) return false;
+        offset += size;
+        return true;
+    }
+};
+
+bool AppendLocalFcPath(std::vector<uint8_t>& data, const std::wstring& path)
+{
+    if (path.empty() || path.size() > kLocalMaxPathChars || path.find(L'\0') != std::wstring::npos) return false;
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(),
+        static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0 || data.size() + sizeof(uint32_t) + size > kLocalFcMaxBytes) return false;
+    AppendLocalFcNumber(data, static_cast<uint32_t>(size));
+    const auto offset = data.size();
+    data.resize(offset + size);
+    return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()),
+        reinterpret_cast<char*>(data.data() + offset), size, nullptr, nullptr) == size;
+}
+
+uint32_t LocalFcChecksum(const uint8_t* payload, size_t size)
+{
+    return av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE), 0, payload, size);
+}
+
+LoudnessFolders ReadLocalFc(const fs::path& path)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return {};
+    const auto size = file.tellg();
+    if (size < static_cast<std::streamoff>(kLocalFcHeaderSize + sizeof(uint32_t)) ||
+        size > static_cast<std::streamoff>(kLocalFcMaxBytes)) return {};
+
+    std::vector<uint8_t> data(static_cast<size_t>(size));
+    if (!file.seekg(0) || !file.read(reinterpret_cast<char*>(data.data()), data.size()) ||
+        memcmp(data.data(), kLocalFcMagic, sizeof(kLocalFcMagic)) != 0) return {};
+    LocalFcReader reader{ data };
+    for (const auto expected : kLocalFcIdentity) {
+        uint32_t value = 0;
+        if (!reader.Read(value) || value != expected) return {};
+    }
+    uint32_t payloadSize = 0, checksum = 0, folderCount = 0;
+    if (!reader.Read(payloadSize) || !reader.Read(checksum) || payloadSize != reader.Remaining() ||
+        checksum != LocalFcChecksum(data.data() + reader.offset, payloadSize) ||
+        !reader.Read(folderCount) || folderCount > kLocalFcMaxFolders) return {};
+
+    LoudnessFolders restored;
+    uint32_t trackCount = 0;
+    for (uint32_t i = 0; i < folderCount; ++i) {
+        std::wstring directory;
+        uint32_t entries = 0;
+        if (!reader.Path(directory) || !reader.Read(entries) || !entries ||
+            entries > kLocalFcMaxTracks - trackCount || entries > reader.Remaining() / kLocalFcMinTrackBytes ||
+            !fs::path(directory).is_absolute() || LocalLoudnessFolderKey(directory).native() != directory) return {};
+        auto [folder, inserted] = restored.try_emplace(std::move(directory));
+        if (!inserted) return {};
+        auto& gains = folder->second.gains;
+        gains.reserve(entries);
+        trackCount += entries;
+        for (uint32_t j = 0; j < entries; ++j) {
+            std::wstring name;
+            LocalFileStamp stamp{};
+            uint16_t encoded = 0;
+            if (!reader.Path(name) || name == L"." || name == L".." ||
+                name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos ||
+                !reader.Read(stamp.size) || !reader.Read(stamp.modified) || !reader.Read(stamp.created) ||
+                !reader.Read(encoded)) return {};
+            const int tenths = encoded < 0x8000 ? encoded : static_cast<int>(encoded) - 0x10000;
+            if (tenths < kLoudnessMinGainDb * 10 || tenths > kLoudnessMaxGainDb * 10 ||
+                !gains.try_emplace(std::move(name), LocalPreGainResult{ stamp, tenths / 10.0 }).second) return {};
+        }
+    }
+    if (reader.Remaining()) return {};
+    return restored;
+}
+
+bool SaveLocalFc(const fs::path& path, const LoudnessFolders& folders)
+{
+    std::vector<uint8_t> data(std::begin(kLocalFcMagic), std::end(kLocalFcMagic));
+    for (auto value : kLocalFcIdentity) AppendLocalFcNumber(data, value);
+    AppendLocalFcNumber(data, uint32_t{}); // Payload size
+    AppendLocalFcNumber(data, uint32_t{}); // Checksum
+    AppendLocalFcNumber(data, uint32_t{}); // Number of folders
+    uint32_t folderCount = 0, trackCount = 0;
+    for (const auto& [directory, folder] : folders) {
+        const auto count = std::count_if(folder.gains.begin(), folder.gains.end(),
+            [](const auto& file) { return file.second.has_value(); });
+        if (!count) continue;
+        if (folderCount >= kLocalFcMaxFolders || count > kLocalFcMaxTracks - trackCount ||
+            !AppendLocalFcPath(data, directory)) return false;
+        ++folderCount;
+        trackCount += static_cast<uint32_t>(count);
+        AppendLocalFcNumber(data, static_cast<uint32_t>(count));
+        for (const auto& [name, result] : folder.gains) {
+            if (!result) continue;
+            if (!AppendLocalFcPath(data, name) ||
+                data.size() + 3 * sizeof(uint64_t) + sizeof(uint16_t) > kLocalFcMaxBytes) return false;
+            AppendLocalFcNumber(data, result->stamp.size);
+            AppendLocalFcNumber(data, result->stamp.modified);
+            AppendLocalFcNumber(data, result->stamp.created);
+            AppendLocalFcNumber(data, static_cast<uint16_t>(std::lround(result->gainDb * 10)));
+        }
+    }
+    StoreLocalFcNumber(data, kLocalFcHeaderSize, folderCount);
+    const auto payloadSize = static_cast<uint32_t>(data.size() - kLocalFcHeaderSize);
+    StoreLocalFcNumber(data, kLocalFcHeaderSize - 2 * sizeof(uint32_t), payloadSize);
+    StoreLocalFcNumber(data, kLocalFcHeaderSize - sizeof(uint32_t),
+        LocalFcChecksum(data.data() + kLocalFcHeaderSize, payloadSize));
+
+    auto temp = path;
+    temp += L".tmp";
+    DeleteFileW(temp.c_str());
+    const HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool saved = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+        written == data.size() && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file) != FALSE;
+    if (saved && closed && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return true;
+    }
+    DeleteFileW(temp.c_str());
+    return false;
+}
+
+// These entries are owned by the folder cache; callers hold loudnessMutex.
+std::optional<LocalPreGainResult>* FindLocalPreGainEntry(const fs::path& path,
+    LoudnessFolders& folders = loudnessFolders)
+{
+    const auto folder = folders.find(LocalLoudnessFolderKey(path.parent_path()).native());
+    if (folder == folders.end()) return nullptr;
+    const auto file = folder->second.gains.find(path.filename().native());
+    return file == folder->second.gains.end() ? nullptr : &file->second;
+}
 
 std::optional<double> FindLocalPreGain(const std::wstring& path, const LocalFileStamp& stamp)
 {
+    if (loudnessCacheLoading.load()) return std::nullopt;
     std::lock_guard lock(loudnessMutex);
-    const auto found = loudnessFileGains.find(path);
-    if (found == loudnessFileGains.end() || !found->second || !(found->second->stamp == stamp)) {
-        return std::nullopt;
+    const auto* entry = FindLocalPreGainEntry(path);
+    if (!entry || !*entry || !((*entry)->stamp == stamp)) return std::nullopt;
+    return (*entry)->gainDb;
+}
+
+void ApplyLocalStampRebind(const std::wstring& path, const LocalFileStamp& before, const LocalFileStamp& after)
+{
+    auto* entry = FindLocalPreGainEntry(path);
+    if (!entry || !*entry || !((*entry)->stamp == before)) return;
+    (*entry)->stamp = after;
+    loudnessCacheDirty = true;
+    // An in-flight scan of the old version must not overwrite the rebound entry.
+    ++loudnessRevision;
+}
+
+void PublishLocalFc(LoudnessFolders restored)
+{
+    std::lock_guard lock(loudnessMutex);
+    for (const auto& path : loudnessCacheRemovals) {
+        if (auto* saved = FindLocalPreGainEntry(path, restored); saved && *saved) {
+            saved->reset();
+            loudnessCacheDirty = true;
+        }
     }
-    return found->second->gainDb;
+    loudnessCacheRemovals.clear();
+
+    loudnessFolders.merge(restored);
+    // A folder already scanned in this session owns its membership, not the disk snapshot.
+    for (auto& [directory, folder] : restored) {
+        auto& current = loudnessFolders.find(directory)->second.gains;
+        for (auto& [name, result] : folder.gains) {
+            if (!result) continue;
+            if (const auto found = current.find(name); found != current.end()) {
+                if (!found->second) found->second = result;
+            }
+            else loudnessCacheDirty = true;
+        }
+    }
+    for (const auto& change : loudnessCacheRebinds) {
+        ApplyLocalStampRebind(change.path, change.before, change.after);
+    }
+    loudnessCacheRebinds.clear();
+    loudnessCacheLoading.store(false);
 }
 
 void RebindLocalLoudnessAfterCoverSave(const std::wstring& path, const BY_HANDLE_FILE_INFORMATION& original,
@@ -1169,11 +1472,8 @@ void RebindLocalLoudnessAfterCoverSave(const std::wstring& path, const BY_HANDLE
         saved.ftLastWriteTime, saved.ftCreationTime);
     if (before == after) return;
     std::lock_guard lock(loudnessMutex);
-    const auto found = loudnessFileGains.find(path);
-    if (found == loudnessFileGains.end() || !found->second || !(found->second->stamp == before)) return;
-    found->second->stamp = after;
-    // An in-flight scan of the old version must not overwrite the rebound entry.
-    ++loudnessRevision;
+    if (loudnessCacheLoading.load()) loudnessCacheRebinds.push_back({ path, before, after });
+    else ApplyLocalStampRebind(path, before, after);
 }
 
 std::optional<double> MeasureLocalPreGain(const std::wstring& path, uint64_t revision)
@@ -1266,6 +1566,16 @@ std::optional<double> MeasureLocalPreGain(const std::wstring& path, uint64_t rev
 void LocalLoudnessLoop()
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    if (loudnessCacheLoading.load()) {
+        LoudnessFolders restored;
+        try {
+            restored = ReadLocalFc(loudnessCachePath);
+        }
+        catch (const std::exception&) {
+            // The cache is disposable; a read or allocation failure must not stop analysis.
+        }
+        PublishLocalFc(std::move(restored));
+    }
     for (;;) {
         std::wstring path;
         uint64_t revision = 0;
@@ -1273,63 +1583,58 @@ void LocalLoudnessLoop()
         {
             std::unique_lock lock(loudnessMutex);
             loudnessWake.wait(lock, [] {
-                return loudnessClosing || loudnessPriority.Pending() || loudnessFolder.Pending();
+                return loudnessClosing || (loudnessEnabled &&
+                    (loudnessPriority.Pending() || !loudnessPendingFolders.empty()));
             });
             if (loudnessClosing) break;
-            jobs = loudnessPriority.Pending() ? &loudnessPriority : &loudnessFolder;
+            jobs = loudnessPriority.Pending() ? &loudnessPriority : &loudnessPendingFolders.front()->jobs;
             path = jobs->files[jobs->index];
-            if (loudnessFileGains.find(path) == loudnessFileGains.end()) {
-                ++jobs->index;
-                continue;
-            }
             revision = loudnessRevision.load();
         }
         const auto stamp = ReadLocalFileStamp(path);
+        bool needsMeasurement = false;
+        if (stamp) {
+            std::lock_guard lock(loudnessMutex);
+            if (loudnessRevision.load() != revision) continue;
+            if (auto* entry = FindLocalPreGainEntry(path)) {
+                if (*entry && !((*entry)->stamp == *stamp)) {
+                    entry->reset();
+                    loudnessCacheDirty = true;
+                }
+                needsMeasurement = !*entry;
+            }
+        }
         std::optional<double> measured;
-        if (stamp && !FindLocalPreGain(path, *stamp) && loudnessRevision.load() == revision) {
+        if (needsMeasurement && loudnessRevision.load() == revision) {
             measured = MeasureLocalPreGain(path, revision);
             if (measured && !(ReadLocalFileStamp(path) == stamp)) measured.reset();
         }
         std::lock_guard lock(loudnessMutex);
         if (loudnessRevision.load() != revision) continue;
         ++jobs->index;
-        const auto item = loudnessFileGains.find(path);
-        if (item != loudnessFileGains.end()) {
-            if (measured) item->second = LocalPreGainResult{ *stamp, *measured };
-            else if (!stamp || (item->second && !(item->second->stamp == *stamp))) item->second.reset();
+        if (auto* entry = FindLocalPreGainEntry(path)) {
+            if (measured) {
+                *entry = LocalPreGainResult{ *stamp, *measured };
+                loudnessCacheDirty = true;
+            }
+        }
+        if (!jobs->Pending() && jobs != &loudnessPriority) {
+            loudnessPendingFolders.pop_front();
+            *jobs = {};
         }
     }
 }
 
-void UpdateLocalLoudnessJobs(LoudnessJobs& jobs, std::vector<std::wstring> files)
+// Called with loudnessMutex held after changing the scan schedule.
+void WakeLocalLoudnessWorker()
 {
-    std::lock_guard lock(loudnessMutex);
-    if (loudnessClosing) return;
-    if (&jobs == &loudnessFolder) {
-        decltype(loudnessFileGains) next;
-        next.reserve(files.size());
-        for (const auto& path : files) {
-            const auto previous = loudnessFileGains.find(path);
-            next.try_emplace(path, previous == loudnessFileGains.end() ? std::nullopt : previous->second);
-        }
-        loudnessFileGains.swap(next);
-        loudnessPriority = {};
-    }
-    else {
-        files.erase(std::remove_if(files.begin(), files.end(), [&](const auto& path) {
-            return loudnessFileGains.find(path) == loudnessFileGains.end();
-        }), files.end());
-        if (jobs.Pending() && jobs.files == files) return;
-    }
-    if (files.empty() && jobs.files.empty()) return;
-    ++loudnessRevision;
-    jobs = { std::move(files) };
-    if (!loudnessThread.joinable() && jobs.Pending()) {
+    if (!loudnessCacheLoading.load() &&
+        (!loudnessEnabled || (!loudnessPriority.Pending() && loudnessPendingFolders.empty()))) return;
+    if (!loudnessThread.joinable()) {
         try {
             loudnessThread = std::thread(LocalLoudnessLoop);
         }
         catch (const std::system_error&) {
-            jobs = {};
             return;
         }
     }
@@ -1506,8 +1811,14 @@ void WaveformLoop()
     }
 }
 
-LocalPlaybackUpdate::Kind PlayFile(HWND window, const std::wstring& path, unsigned long generation,
-    int64_t startMs, bool retainTrackInfo, const std::shared_ptr<LocalTrackPreGain>& preGain)
+struct LocalPlaybackAttempt {
+    LocalPlaybackUpdate::Kind kind;
+    HRESULT wasapiError = S_OK;
+    bool openingOutput = false;
+};
+
+LocalPlaybackAttempt PlayFile(HWND window, const std::wstring& path, unsigned long generation,
+    int64_t startMs, bool& trackInfoReady, bool& restoringOutput, const std::shared_ptr<LocalTrackPreGain>& preGain)
 {
     using Kind = LocalPlaybackUpdate::Kind;
     localStopPosition = { generation, startMs };
@@ -1516,10 +1827,10 @@ LocalPlaybackUpdate::Kind PlayFile(HWND window, const std::wstring& path, unsign
     InputFile file;
     AVIOInterruptCB interrupt{ [](void*) -> int { return localCancel.load(); }, nullptr };
     if (!file.Open(path, interrupt, true) || canceled()) {
-        if (!canceled() && IsLocalTrackMissing(path)) return Kind::FileMissing;
-        return startMs > 0 ? Kind::SeekError : Kind::FileError;
+        if (!canceled() && IsLocalTrackMissing(path)) return { Kind::FileMissing };
+        return { startMs > 0 ? Kind::SeekError : Kind::FileError };
     }
-    if (startMs > 0 && !file.Seek(startMs)) return Kind::SeekError;
+    if (startMs > 0 && !file.Seek(startMs)) return { Kind::SeekError };
     const AVRational ms{ 1, 1000 };
     const auto base = file.format->streams[file.stream]->time_base;
     const auto origin = file.StreamStart();
@@ -1534,12 +1845,22 @@ LocalPlaybackUpdate::Kind PlayFile(HWND window, const std::wstring& path, unsign
     const auto scale = gainDb
         ? std::optional<float>(static_cast<float>(std::pow(10.0, *gainDb / 20.0))) : std::nullopt;
     LocalAudio audio{ generation, scale, preGain != nullptr };
-    if (!audio.OpenFilters() || !audio.output.Open()) return Kind::OutputError;
+    if (!audio.OpenFilters()) return { Kind::OutputError };
+    if (!audio.output.Open()) return { Kind::OutputError, audio.output.failure, true };
     if (preGain) PostLocalUpdate(window, { Kind::PreGain, generation, {}, 0, gainDb });
-    if (!retainTrackInfo && !trim) PostLocalUpdate(window, { Kind::Ready, generation, file.Info(path) });
+    const auto reportTrackInfo = [&] {
+        if (trackInfoReady) return;
+        PostLocalUpdate(window, { Kind::Ready, generation, file.Info(path) });
+        trackInfoReady = true;
+    };
+    if (!trim) reportTrackInfo();
 
     int64_t elapsed = 0, offsetMs = startMs, lastReported = -100;
     const auto report = [&](int64_t played) {
+        if (restoringOutput) {
+            restoringOutput = false;
+            PostLocalUpdate(window, { Kind::OutputRecovered, generation });
+        }
         if (played - lastReported >= 100) {
             lastReported = played;
             PostLocalUpdate(window, { Kind::Position, generation, {}, offsetMs + played });
@@ -1557,7 +1878,7 @@ LocalPlaybackUpdate::Kind PlayFile(HWND window, const std::wstring& path, unsign
                 av_rescale_q(skip, sample, ms);
             offsetMs = (std::max)(startMs, actualMs);
             trim = false;
-            if (!retainTrackInfo) PostLocalUpdate(window, { Kind::Ready, generation, file.Info(path) });
+            reportTrackInfo();
         }
         if (!audio.Convert(frame, elapsed, skip)) return false;
         if (audio.submitted) report(elapsed);
@@ -1575,15 +1896,17 @@ LocalPlaybackUpdate::Kind PlayFile(HWND window, const std::wstring& path, unsign
         }) ? Kind::End : Kind::OutputError;
     }
     if (audio.output.started) {
-        localStopPosition.positionMs = offsetMs + audio.output.StopPositionMs(audio.submitted, elapsed);
+        // After invalidation the old buffer is gone; resume from the last successful padding sample.
+        localStopPosition.positionMs = offsetMs + (FAILED(audio.output.failure)
+            ? elapsed : audio.output.StopPositionMs(audio.submitted, elapsed));
     }
-    return result;
+    return { result, audio.output.failure };
 }
 
 } // namespace
 
 void RequestLocalFolderScan(HWND window, unsigned revision, const std::wstring& folder,
-    const std::wstring& restoreRoot)
+    const std::wstring& restoreRoot, const std::wstring& restoreTrack)
 {
     std::lock_guard lock(libraryMutex);
     if (libraryClosing) return;
@@ -1591,7 +1914,7 @@ void RequestLocalFolderScan(HWND window, unsigned revision, const std::wstring& 
     probeRequest.reset();
     scanRequest.reset();
     libraryUpdates.clear();
-    if (!folder.empty()) scanRequest = LibraryRequest{ window, revision, token, folder, {}, restoreRoot };
+    if (!folder.empty()) scanRequest = LibraryRequest{ window, revision, token, folder, {}, restoreRoot, restoreTrack };
     if (!libraryThread.joinable() && scanRequest) libraryThread = std::thread(LibraryLoop);
     libraryWake.notify_one();
 }
@@ -1605,20 +1928,82 @@ void RequestLocalTrackInfo(HWND window, unsigned revision, std::vector<std::wstr
     libraryWake.notify_one();
 }
 
-void RequestLocalLoudnessScan(std::vector<std::wstring> files)
+void StartLocalLoudnessCache()
 {
-    UpdateLocalLoudnessJobs(loudnessFolder, std::move(files));
+    std::error_code error;
+    const auto path = fs::absolute(L"local_fc.dat", error);
+    if (error) return;
+    std::lock_guard lock(loudnessMutex);
+    if (loudnessClosing || loudnessThread.joinable()) return;
+    loudnessCachePath = path;
+    loudnessCacheLoading.store(true);
+    WakeLocalLoudnessWorker();
+}
+
+void SetLocalLoudnessEnabled(bool enabled)
+{
+    std::lock_guard lock(loudnessMutex);
+    if (loudnessClosing || loudnessEnabled == enabled) return;
+    loudnessEnabled = enabled;
+    if (!enabled) loudnessPriority = {};
+    ++loudnessRevision;
+    WakeLocalLoudnessWorker();
+}
+
+void RequestLocalLoudnessScan(const std::wstring& directory, std::vector<std::wstring> files)
+{
+    const auto key = LocalLoudnessFolderKey(directory);
+    std::lock_guard lock(loudnessMutex);
+    if (loudnessClosing) return;
+    auto& folder = loudnessFolders[key.native()];
+    decltype(folder.gains) next;
+    next.reserve(files.size());
+    for (const auto& path : files) {
+        const auto name = fs::path(path).filename();
+        const auto previous = folder.gains.find(name.native());
+        next.try_emplace(name.native(), previous == folder.gains.end() ? std::nullopt : previous->second);
+    }
+    if (!loudnessCacheDirty) {
+        loudnessCacheDirty = std::any_of(folder.gains.begin(), folder.gains.end(), [&](const auto& file) {
+            return file.second && next.find(file.first) == next.end();
+        });
+    }
+    folder.gains.swap(next);
+
+    auto& pending = loudnessPendingFolders;
+    pending.erase(std::remove(pending.begin(), pending.end(), &folder), pending.end());
+    folder.jobs = { std::move(files) };
+    if (folder.jobs.Pending()) pending.push_front(&folder);
+    ++loudnessRevision;
+    WakeLocalLoudnessWorker();
 }
 
 void PrioritizeLocalLoudness(std::vector<std::wstring> files)
 {
-    UpdateLocalLoudnessJobs(loudnessPriority, std::move(files));
+    std::lock_guard lock(loudnessMutex);
+    if (loudnessClosing || !loudnessEnabled) return;
+    files.erase(std::remove_if(files.begin(), files.end(), [](const auto& path) {
+        return !FindLocalPreGainEntry(path);
+    }), files.end());
+    if (loudnessPriority.files == files && (files.empty() || loudnessPriority.Pending())) return;
+    loudnessPriority = { std::move(files) };
+    ++loudnessRevision;
+    WakeLocalLoudnessWorker();
 }
 
 void RemoveLocalLoudnessTrack(const std::wstring& path)
 {
+    const fs::path file(path);
     std::lock_guard lock(loudnessMutex);
-    loudnessFileGains.erase(path);
+    if (loudnessCacheLoading.load()) loudnessCacheRemovals.push_back(path);
+    const auto folder = loudnessFolders.find(LocalLoudnessFolderKey(file.parent_path()).native());
+    if (folder != loudnessFolders.end()) {
+        const auto found = folder->second.gains.find(file.filename().native());
+        if (found != folder->second.gains.end()) {
+            if (found->second) loudnessCacheDirty = true;
+            folder->second.gains.erase(found);
+        }
+    }
 }
 
 std::vector<LocalLibraryUpdate> TakeLocalLibraryUpdates()
@@ -1728,6 +2113,14 @@ void ShutdownLocalLibrary()
     if (coverJobThread.joinable()) coverJobThread.join();
     if (waveformThread.joinable()) waveformThread.join();
     if (loudnessThread.joinable()) loudnessThread.join();
+    if (loudnessCacheDirty && !loudnessCachePath.empty()) {
+        try {
+            if (SaveLocalFc(loudnessCachePath, loudnessFolders)) loudnessCacheDirty = false;
+        }
+        catch (const std::exception&) {
+            // Keep the existing snapshot if the new one cannot be written.
+        }
+    }
 }
 
 void UpdateLocalPlaybackEffects()
@@ -1745,8 +2138,33 @@ void StartLocalPlaybackWorker(HWND window, std::wstring path, unsigned long gene
     localCancel.store(false);
     localThread = std::thread([window, path = std::move(path), generation, startMs, retainTrackInfo,
         preGain = std::move(preGain)] {
-        const auto result = PlayFile(window, path, generation, startMs, retainTrackInfo, preGain);
-        PostLocalUpdate(window, { result, generation });
+        using Kind = LocalPlaybackUpdate::Kind;
+        constexpr int kMaxReopenAttempts = 8;
+        constexpr ULONGLONG kReopenIntervalMs = 200;
+        constexpr int64_t kStablePlaybackMs = 250;
+        bool trackInfoReady = retainTrackInfo, restoringOutput = false;
+        int64_t position = startMs;
+        int attempts = 0;
+        while (!localCancel.load()) {
+            const auto result = PlayFile(window, path, generation, position, trackInfoReady, restoringOutput, preGain);
+            if (localCancel.load()) return;
+            const auto resumeAt = localStopPosition.positionMs;
+            if (resumeAt - position >= kStablePlaybackMs) attempts = 0;
+            const bool invalidated = result.wasapiError == AUDCLNT_E_DEVICE_INVALIDATED ||
+                result.wasapiError == AUDCLNT_E_RESOURCES_INVALIDATED;
+            if (!(invalidated || (restoringOutput && result.openingOutput)) || attempts >= kMaxReopenAttempts) {
+                PostLocalUpdate(window, { result.kind, generation });
+                return;
+            }
+            if (!restoringOutput) {
+                restoringOutput = true;
+                PostLocalUpdate(window, { Kind::OutputReconnecting, generation, {}, resumeAt });
+            }
+            position = resumeAt;
+            ++attempts;
+            const auto retryAt = GetTickCount64() + kReopenIntervalMs;
+            while (!localCancel.load() && GetTickCount64() < retryAt) Sleep(10);
+        }
     });
 }
 

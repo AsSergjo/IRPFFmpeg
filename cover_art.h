@@ -55,6 +55,7 @@ std::string FindCachedStationArtwork(const std::wstring& stationUrl);
 std::wstring FindCachedTrackArtwork(const std::wstring& trackName);
 void SetStationThumbnailRequests(const std::vector<StationThumbnailRequest>& requests);
 std::vector<StationThumbnailResult> TakeStationThumbnailResults();
+void ApplyThumbnailCornerMask(std::vector<uint32_t>& pixels, int size);
 void SaveCoverCacheIndex();
 void SetClearCoverCacheOnExit(bool enabled);
 bool IsClearCoverCacheOnExitEnabled();

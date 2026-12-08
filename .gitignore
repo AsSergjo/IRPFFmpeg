@@ -47,6 +47,9 @@ vcpkg.applocal.log
 
 # Runtime state
 app.dat
+local_loudness.dat
+local_fc.dat
+local_fc.dat.tmp
 debug_log.txt
 playlist_last.m3u
 playlist_main.m3u

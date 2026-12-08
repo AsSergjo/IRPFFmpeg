@@ -2,6 +2,8 @@
 #define NOMINMAX
 #include <string>
 #include <vector>
+#include <cstdint>
+#include <optional>
 #include <windows.h>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
@@ -63,11 +65,17 @@ struct StationPlaylistCatalog {
     std::vector<SavedStationPlaylist> entries;
 };
 
+enum class MainListTab : uint8_t { Stations, History, Folders };
+struct MainBrowseState {
+    MainListTab tab = MainListTab::Stations;
+    std::wstring stationPlaylist, localFolder, localTrack;
+};
+
 // Functions for saving/loading to/from app.dat
 bool loadPlaylistFromDat(const std::wstring& filename, std::vector<PlaylistItem>& playlist, int& selectedIndex,
-    StationPlaylistCatalog& catalog);
+    StationPlaylistCatalog& catalog, std::optional<MainBrowseState>& browseState);
 void savePlaylistToDat(const std::wstring& filename, const std::vector<PlaylistItem>& playlist, int selectedIndex,
-    const StationPlaylistCatalog& catalog);
+    const StationPlaylistCatalog& catalog, const MainBrowseState& browseState);
 
 // Функция для отрисовки изображения
 enum class CoverArtworkKind { TrackCover, StationLogo, LocalPlaceholder };
